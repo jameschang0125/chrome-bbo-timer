@@ -30,6 +30,8 @@ class BBOObserver {
     this._observers = [];
     this._boardObserver = null;
     this._nameBars = [];
+    this._seatPositions = [...BBOObserver.SEAT_POSITIONS];
+    this._hasTable = false;
   }
 
   /**
@@ -47,29 +49,27 @@ class BBOObserver {
   }
 
   /**
+   * Override the default DOM-index-to-seat mapping when page state is available.
+   * @param {string[]} seats
+   */
+  setSeatPositions(seats) {
+    if (!Array.isArray(seats) || seats.length < 4) return;
+
+    const next = seats.slice(0, 4).map((seat, index) => {
+      return typeof seat === 'string' && seat ? seat : BBOObserver.SEAT_POSITIONS[index];
+    });
+
+    this._seatPositions = next;
+  }
+
+  /**
    * Find .nameBarClass elements and start observing.
    * @returns {boolean} true if name bars were found
    */
   start() {
-    this._nameBars = Array.from(document.querySelectorAll('.nameBarClass'));
-    if (this._nameBars.length < 4) return false;
+    if (!this._syncNameBars()) return false;
 
-    // Observe class/style changes on each name bar.
-    this._nameBars.forEach((bar) => {
-      const observer = new MutationObserver(() => {
-        this._detectActive();
-      });
-      observer.observe(bar, {
-        attributes: true,
-        attributeFilter: ['class', 'style']
-      });
-      this._observers.push(observer);
-    });
-
-    // Do an initial detection
-    this._detectActive();
-
-    // Observe body for deal-end-panel (new board indicator)
+    // Observe body for deal-end-panel and table mount/unmount changes.
     this._startBoardObserver();
 
     return true;
@@ -87,6 +87,59 @@ class BBOObserver {
       this._boardObserver.disconnect();
       this._boardObserver = null;
     }
+    this._nameBars = [];
+    this._hasTable = false;
+  }
+
+  /** @private */
+  _syncNameBars() {
+    const nextNameBars = Array.from(document.querySelectorAll('.nameBarClass')).slice(0, 4);
+    if (nextNameBars.length < 4) {
+      this._disconnectNameBarObservers();
+      this._nameBars = [];
+      this._hasTable = false;
+      return false;
+    }
+
+    if (this._hasSameNameBars(nextNameBars)) {
+      this._hasTable = true;
+      return true;
+    }
+
+    this._disconnectNameBarObservers();
+    this._nameBars = nextNameBars;
+    this._hasTable = true;
+
+    // Observe class/style changes on each name bar.
+    this._nameBars.forEach((bar) => {
+      const observer = new MutationObserver(() => {
+        this._detectActive();
+      });
+      observer.observe(bar, {
+        attributes: true,
+        attributeFilter: ['class', 'style']
+      });
+      this._observers.push(observer);
+    });
+
+    this._detectActive();
+    return true;
+  }
+
+  /** @private */
+  _disconnectNameBarObservers() {
+    for (const obs of this._observers) {
+      obs.disconnect();
+    }
+    this._observers = [];
+  }
+
+  /** @private */
+  _hasSameNameBars(nextNameBars) {
+    return (
+      this._nameBars.length === nextNameBars.length &&
+      this._nameBars.every((bar, index) => bar === nextNameBars[index])
+    );
   }
 
   /** @private */
@@ -96,7 +149,7 @@ class BBOObserver {
 
     for (let i = 0; i < styles.length; i++) {
       if (this._matchesKnownActiveStyle(styles[i])) {
-        activeSeat = BBOObserver.SEAT_POSITIONS[i];
+        activeSeat = this._seatPositions[i] || BBOObserver.SEAT_POSITIONS[i];
         break;
       }
     }
@@ -110,7 +163,7 @@ class BBOObserver {
       for (let i = 0; i < styles.length; i++) {
         const count = counts.get(styles[i].signature);
         if (count === 1 && counts.size > 1) {
-          activeSeat = BBOObserver.SEAT_POSITIONS[i];
+          activeSeat = this._seatPositions[i] || BBOObserver.SEAT_POSITIONS[i];
           break;
         }
       }
@@ -141,14 +194,23 @@ class BBOObserver {
   /** @private */
   _startBoardObserver() {
     let dealEndVisible = !!document.querySelector('.deal-end-panel');
+    let hadTable = this._hasTable;
 
     this._boardObserver = new MutationObserver(() => {
+      const hasTable = this._syncNameBars();
       const nowVisible = !!document.querySelector('.deal-end-panel');
-      // New board: panel was visible (end of previous board) and just disappeared
-      if (dealEndVisible && !nowVisible) {
+
+      // New board: panel was visible and disappeared while we stayed at a table.
+      if (hadTable && hasTable && dealEndVisible && !nowVisible) {
         if (this._onNewBoard) this._onNewBoard();
       }
+
+      if (hadTable && !hasTable && this._onActiveChange) {
+        this._onActiveChange(null);
+      }
+
       dealEndVisible = nowVisible;
+      hadTable = hasTable;
     });
 
     this._boardObserver.observe(document.body, {
