@@ -3,7 +3,7 @@
   z-index: 999999;
   background: rgba(0, 0, 0, 0.75);
   border-radius: 8px;
-  padding: 8px;
+  padding: 10px 8px 8px;
   cursor: grab;
   user-select: none;
   font-family: "Courier New", Courier, monospace;
@@ -36,6 +36,11 @@
   border-radius: 4px;
   white-space: nowrap;
   transition: background-color 0.2s, color 0.2s;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
 .bbo-timer-cell.active {
@@ -60,4 +65,91 @@
 #bbo-timer-reset:hover {
   background: rgba(255, 255, 255, 0.15);
   color: #fff;
+}
+
+#bbo-timer-expand {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 3px;
+  background: none;
+  color: rgba(255, 255, 255, 0.7);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+#bbo-timer-expand:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}
+
+#bbo-timer-popup {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 130px;
+  max-height: 220px;
+  overflow-y: auto;
+  background: rgba(0, 0, 0, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 8px;
+  padding: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+}
+
+#bbo-timer-popup[hidden] {
+  display: none;
+}
+
+.bbo-timer-popup-title {
+  font-weight: bold;
+  margin-bottom: 2px;
+}
+
+.bbo-timer-popup-meta {
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
+.bbo-timer-popup-list {
+  display: grid;
+  gap: 4px;
+}
+
+.bbo-timer-popup-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.bbo-timer-popup-row-all {
+  display: grid;
+  grid-template-columns: minmax(12px, auto) repeat(4, auto);
+  align-items: center;
+}
+
+.bbo-timer-popup-row-header {
+  padding-bottom: 2px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  margin-bottom: 2px;
+}
+
+.bbo-timer-popup-label {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.bbo-timer-popup-value {
+  font-weight: bold;
+}
+
+.bbo-timer-popup-empty {
+  color: rgba(255, 255, 255, 0.75);
 }

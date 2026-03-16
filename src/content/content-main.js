@@ -18,6 +18,8 @@
   let latestPageState = null;
   let lastObservedSeat = null;
   let lastAppliedSeat = null;
+  let currentDealKey = null;
+  let currentDealLabel = null;
   let bootObserver = null;
 
   function injectPageBridge() {
@@ -62,7 +64,42 @@
     return seat;
   }
 
+  function syncDealBoundary() {
+    const nextDealKey = latestPageState?.dealKey;
+    if (!nextDealKey) return;
+
+    const nextDealLabel = latestPageState.boardNumber !== null
+      ? String(latestPageState.boardNumber)
+      : null;
+
+    if (currentDealKey === null) {
+      currentDealKey = nextDealKey;
+      currentDealLabel = nextDealLabel;
+      return;
+    }
+
+    if (nextDealKey !== currentDealKey) {
+      if (engine) {
+        engine.finishDeal(currentDealLabel);
+      }
+      lastAppliedSeat = null;
+      currentDealKey = nextDealKey;
+      currentDealLabel = nextDealLabel;
+
+      if (engine && lastObservedSeat) {
+        applyActiveSeat(lastObservedSeat);
+      }
+      return;
+    }
+
+    if (nextDealLabel !== null) {
+      currentDealLabel = nextDealLabel;
+    }
+  }
+
   function applyActiveSeat(seat) {
+    if (!engine) return;
+
     lastObservedSeat = seat;
 
     const resolvedSeat = resolveActingSeat(seat);
@@ -85,6 +122,7 @@
     overlay = new Overlay();
     observer = new BBOObserver();
     syncSeatMapping();
+    syncDealBoundary();
 
     // Wire: observer detects active player → engine tracks time
     observer.onActiveChange((seat) => {
@@ -92,22 +130,24 @@
     });
 
     // Wire: engine ticks → overlay updates display
-    engine.onTick((elapsed, activeSeat) => {
-      overlay.update(elapsed, activeSeat);
-    });
-
-    // Wire: observer detects new board → engine resets
-    observer.onNewBoard(() => {
-      lastObservedSeat = null;
-      lastAppliedSeat = null;
-      engine.reset();
+    engine.onTick((state, activeSeat) => {
+      overlay.update(state, activeSeat);
     });
 
     // Wire: overlay reset button → engine resets
     overlay.onReset(() => {
+      const activeSeat = lastObservedSeat;
       lastObservedSeat = null;
       lastAppliedSeat = null;
       engine.reset();
+      currentDealKey = latestPageState?.dealKey || null;
+      currentDealLabel = latestPageState?.boardNumber !== null
+        ? String(latestPageState.boardNumber)
+        : null;
+
+      if (activeSeat) {
+        applyActiveSeat(activeSeat);
+      }
     });
 
     // Mount and start
@@ -146,6 +186,7 @@
   document.addEventListener(PAGE_STATE_EVENT, (event) => {
     latestPageState = event.detail;
     syncSeatMapping();
+    syncDealBoundary();
 
     if (engine && lastObservedSeat !== null) {
       applyActiveSeat(lastObservedSeat);

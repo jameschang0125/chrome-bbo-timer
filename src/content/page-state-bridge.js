@@ -10,6 +10,9 @@
   const MAX_ITEMS_PER_ARRAY = 80;
 
   let cachedDeal = null;
+  let lastDealRef = null;
+  let lastBoardNumber = null;
+  let dealSequence = 0;
 
   function isObject(value) {
     return !!value && (typeof value === 'object' || typeof value === 'function');
@@ -172,7 +175,16 @@
     const deal = findDeal();
     if (!deal) return null;
 
+    const boardNumber = Number.isInteger(deal.boardNumber) ? deal.boardNumber : null;
+    if (deal !== lastDealRef || boardNumber !== lastBoardNumber) {
+      dealSequence += 1;
+      lastDealRef = deal;
+      lastBoardNumber = boardNumber;
+    }
+
     return {
+      dealKey: dealSequence,
+      boardNumber,
       whosTurn: deal.whosTurn,
       declarer: deal.declarer,
       dummy: deal.dummy,

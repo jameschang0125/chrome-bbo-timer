@@ -8,8 +8,26 @@ class Overlay {
   constructor() {
     this._el = null;
     this._cells = {};
+    this._expandBtn = null;
+    this._popup = null;
+    this._popupTitle = null;
+    this._popupMeta = null;
+    this._popupList = null;
     this._onReset = null;
     this._dragState = null;
+    this._selectedSeat = null;
+    this._showAllDeals = false;
+    this._state = {
+      totals: TimerEngine.createElapsed(),
+      currentDeal: TimerEngine.createElapsed(),
+      dealHistory: []
+    };
+    this._outsideClickHandler = (e) => {
+      if (!this._el || this._el.contains(e.target)) return;
+      this._selectedSeat = null;
+      this._showAllDeals = false;
+      this._renderPopup();
+    };
   }
 
   /**
@@ -30,12 +48,34 @@ class Overlay {
     overlay.id = 'bbo-timer-overlay';
 
     for (const seat of TimerEngine.SEATS) {
-      const cell = document.createElement('div');
+      const cell = document.createElement('button');
+      cell.type = 'button';
       cell.className = `bbo-timer-cell bbo-timer-cell-${seat}`;
       cell.textContent = `${seat} 0:00`;
+      cell.dataset.bboClickable = 'true';
+      cell.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._showAllDeals = false;
+        this._selectedSeat = this._selectedSeat === seat ? null : seat;
+        this._renderPopup();
+      });
       overlay.appendChild(cell);
       this._cells[seat] = cell;
     }
+
+    const expandBtn = document.createElement('button');
+    expandBtn.type = 'button';
+    expandBtn.id = 'bbo-timer-expand';
+    expandBtn.textContent = '+';
+    expandBtn.title = 'Show all deals';
+    expandBtn.dataset.bboClickable = 'true';
+    expandBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._selectedSeat = null;
+      this._showAllDeals = !this._showAllDeals;
+      this._renderPopup();
+    });
+    overlay.appendChild(expandBtn);
 
     const resetBtn = document.createElement('button');
     resetBtn.id = 'bbo-timer-reset';
@@ -46,10 +86,35 @@ class Overlay {
     });
     overlay.appendChild(resetBtn);
 
+    const popup = document.createElement('div');
+    popup.id = 'bbo-timer-popup';
+    popup.hidden = true;
+    popup.dataset.bboClickable = 'true';
+
+    const popupTitle = document.createElement('div');
+    popupTitle.className = 'bbo-timer-popup-title';
+    popup.appendChild(popupTitle);
+
+    const popupMeta = document.createElement('div');
+    popupMeta.className = 'bbo-timer-popup-meta';
+    popup.appendChild(popupMeta);
+
+    const popupList = document.createElement('div');
+    popupList.className = 'bbo-timer-popup-list';
+    popup.appendChild(popupList);
+
+    overlay.appendChild(popup);
+
     this._el = overlay;
+    this._expandBtn = expandBtn;
+    this._popup = popup;
+    this._popupTitle = popupTitle;
+    this._popupMeta = popupMeta;
+    this._popupList = popupList;
     this._restorePosition();
     this._initDrag();
     document.body.appendChild(overlay);
+    document.addEventListener('mousedown', this._outsideClickHandler);
   }
 
   /**
@@ -59,23 +124,33 @@ class Overlay {
     if (this._el && this._el.parentNode) {
       this._el.parentNode.removeChild(this._el);
     }
+    document.removeEventListener('mousedown', this._outsideClickHandler);
     this._el = null;
     this._cells = {};
+    this._expandBtn = null;
+    this._popup = null;
+    this._popupTitle = null;
+    this._popupMeta = null;
+    this._popupList = null;
   }
 
   /**
-   * Update displayed times and active highlight.
-   * @param {Record<string, number>} elapsed — ms per seat
+   * Update displayed times, active highlight, and popup contents.
+   * @param {{ totals: Record<string, number>, currentDeal: Record<string, number>, dealHistory: Array<{label: string|null, elapsed: Record<string, number>}> }} state
    * @param {string|null} activeSeat
    */
-  update(elapsed, activeSeat) {
+  update(state, activeSeat) {
+    this._state = state;
+
     for (const seat of TimerEngine.SEATS) {
       const cell = this._cells[seat];
       if (!cell) continue;
-      const time = Overlay.formatTime(elapsed[seat] || 0);
+      const time = Overlay.formatTime(state.totals[seat] || 0);
       cell.textContent = `${seat} ${time}`;
       cell.classList.toggle('active', seat === activeSeat);
     }
+
+    this._renderPopup();
   }
 
   /**
@@ -127,7 +202,7 @@ class Overlay {
   /** @private */
   _initDrag() {
     this._el.addEventListener('mousedown', (e) => {
-      if (e.target.id === 'bbo-timer-reset') return;
+      if (e.target.closest('[data-bbo-clickable="true"]')) return;
       e.preventDefault();
       this._dragState = {
         startX: e.clientX,
@@ -158,5 +233,99 @@ class Overlay {
       document.addEventListener('mousemove', onMove);
       document.addEventListener('mouseup', onUp);
     });
+  }
+
+  /** @private */
+  _renderPopup() {
+    if (!this._popup) {
+      return;
+    }
+
+    this._expandBtn.textContent = this._showAllDeals ? '-' : '+';
+    this._expandBtn.title = this._showAllDeals ? 'Hide all deals' : 'Show all deals';
+
+    if (!this._selectedSeat && !this._showAllDeals) {
+      if (this._popup) this._popup.hidden = true;
+      return;
+    }
+
+    const deals = this._state.dealHistory;
+    this._popup.hidden = false;
+    this._popupMeta.textContent = `${deals.length} deal${deals.length === 1 ? '' : 's'}`;
+    this._popupList.replaceChildren();
+
+    if (!deals.length) {
+      const empty = document.createElement('div');
+      empty.className = 'bbo-timer-popup-empty';
+      empty.textContent = 'No completed deals yet';
+      this._popupList.appendChild(empty);
+      return;
+    }
+
+    if (this._showAllDeals) {
+      this._renderAllDealsPopup(deals);
+      return;
+    }
+
+    const seat = this._selectedSeat;
+    const total = this._state.totals[seat] || 0;
+    this._popupTitle.textContent = `${seat} ${Overlay.formatTime(total)}`;
+
+    for (const deal of deals) {
+      const row = document.createElement('div');
+      row.className = 'bbo-timer-popup-row';
+
+      const label = document.createElement('span');
+      label.className = 'bbo-timer-popup-label';
+      label.textContent = deal.label ? `${deal.label} -` : '';
+      row.appendChild(label);
+
+      const value = document.createElement('span');
+      value.className = 'bbo-timer-popup-value';
+      value.textContent = Overlay.formatTime(deal.elapsed[seat] || 0);
+      row.appendChild(value);
+
+      this._popupList.appendChild(row);
+    }
+  }
+
+  /** @private */
+  _renderAllDealsPopup(deals) {
+    this._popupTitle.textContent = 'All Seats';
+
+    const header = document.createElement('div');
+    header.className = 'bbo-timer-popup-row bbo-timer-popup-row-all bbo-timer-popup-row-header';
+
+    const labelHeader = document.createElement('span');
+    labelHeader.className = 'bbo-timer-popup-label';
+    header.appendChild(labelHeader);
+
+    for (const seat of TimerEngine.SEATS) {
+      const seatHeader = document.createElement('span');
+      seatHeader.className = 'bbo-timer-popup-value';
+      seatHeader.textContent = seat;
+      header.appendChild(seatHeader);
+    }
+
+    this._popupList.appendChild(header);
+
+    for (const deal of deals) {
+      const row = document.createElement('div');
+      row.className = 'bbo-timer-popup-row bbo-timer-popup-row-all';
+
+      const label = document.createElement('span');
+      label.className = 'bbo-timer-popup-label';
+      label.textContent = deal.label || '';
+      row.appendChild(label);
+
+      for (const seat of TimerEngine.SEATS) {
+        const value = document.createElement('span');
+        value.className = 'bbo-timer-popup-value';
+        value.textContent = Overlay.formatTime(deal.elapsed[seat] || 0);
+        row.appendChild(value);
+      }
+
+      this._popupList.appendChild(row);
+    }
   }
 }
