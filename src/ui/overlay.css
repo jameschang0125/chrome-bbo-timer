@@ -1,0 +1,63 @@
+#bbo-timer-overlay {
+  position: fixed;
+  z-index: 999999;
+  background: rgba(0, 0, 0, 0.75);
+  border-radius: 8px;
+  padding: 8px;
+  cursor: grab;
+  user-select: none;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 14px;
+  color: #fff;
+  line-height: 1.4;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  display: grid;
+  grid-template-columns: auto auto auto;
+  grid-template-rows: auto auto auto;
+  gap: 2px 6px;
+  align-items: center;
+  justify-items: center;
+  min-width: 120px;
+}
+
+#bbo-timer-overlay.dragging {
+  cursor: grabbing;
+  opacity: 0.85;
+}
+
+/* Grid positions: N top-center, W mid-left, E mid-right, S bottom-center */
+.bbo-timer-cell-N { grid-column: 2; grid-row: 1; }
+.bbo-timer-cell-W { grid-column: 1; grid-row: 2; }
+.bbo-timer-cell-E { grid-column: 3; grid-row: 2; }
+.bbo-timer-cell-S { grid-column: 2; grid-row: 3; }
+
+.bbo-timer-cell {
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  transition: background-color 0.2s, color 0.2s;
+}
+
+.bbo-timer-cell.active {
+  background-color: rgb(255, 206, 0);
+  color: #000;
+  font-weight: bold;
+}
+
+#bbo-timer-reset {
+  grid-column: 2;
+  grid-row: 2;
+  background: none;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  color: rgba(255, 255, 255, 0.7);
+  border-radius: 4px;
+  font-size: 10px;
+  padding: 1px 6px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+#bbo-timer-reset:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}
