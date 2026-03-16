@@ -93,7 +93,9 @@ class BBOObserver {
 
   /** @private */
   _syncNameBars() {
-    const nextNameBars = Array.from(document.querySelectorAll('.nameBarClass')).slice(0, 4);
+    const nextNameBars = Array.from(document.querySelectorAll('.nameBarClass'))
+      .filter((bar) => this._isVisibleNameBar(bar))
+      .slice(0, 4);
     if (nextNameBars.length < 4) {
       this._disconnectNameBarObservers();
       this._nameBars = [];
@@ -140,6 +142,19 @@ class BBOObserver {
       this._nameBars.length === nextNameBars.length &&
       this._nameBars.every((bar, index) => bar === nextNameBars[index])
     );
+  }
+
+  /** @private */
+  _isVisibleNameBar(bar) {
+    if (!bar?.isConnected) return false;
+
+    const style = getComputedStyle(bar);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+
+    const rect = bar.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
   /** @private */

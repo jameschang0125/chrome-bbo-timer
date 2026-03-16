@@ -61,7 +61,6 @@ class TimerEngine {
    * Reset all totals, current deal state, and history.
    */
   reset() {
-    this.stop();
     this.totalElapsed = TimerEngine.createElapsed();
     this.currentDealElapsed = TimerEngine.createElapsed();
     this.dealHistory = [];

@@ -37,6 +37,12 @@
     return Number.isInteger(seatId) ? SEAT_LABELS[seatId] || null : null;
   }
 
+  function getBoardLabel(pageState) {
+    return pageState && pageState.boardNumber !== null
+      ? String(pageState.boardNumber)
+      : null;
+  }
+
   function syncSeatMapping() {
     if (!observer || !latestPageState?.nameBarSeats) return;
 
@@ -68,9 +74,7 @@
     const nextDealKey = latestPageState?.dealKey;
     if (!nextDealKey) return;
 
-    const nextDealLabel = latestPageState.boardNumber !== null
-      ? String(latestPageState.boardNumber)
-      : null;
+    const nextDealLabel = getBoardLabel(latestPageState);
 
     if (currentDealKey === null) {
       currentDealKey = nextDealKey;
@@ -116,11 +120,13 @@
     const nameBars = document.querySelectorAll('.nameBarClass');
     if (nameBars.length < 4) return false;
 
-    window.__bboTimerInitialized = true;
+    const nextEngine = new TimerEngine();
+    const nextOverlay = new Overlay();
+    const nextObserver = new BBOObserver();
 
-    engine = new TimerEngine();
-    overlay = new Overlay();
-    observer = new BBOObserver();
+    engine = nextEngine;
+    overlay = nextOverlay;
+    observer = nextObserver;
     syncSeatMapping();
     syncDealBoundary();
 
@@ -141,18 +147,24 @@
       lastAppliedSeat = null;
       engine.reset();
       currentDealKey = latestPageState?.dealKey || null;
-      currentDealLabel = latestPageState?.boardNumber !== null
-        ? String(latestPageState.boardNumber)
-        : null;
+      currentDealLabel = getBoardLabel(latestPageState);
 
       if (activeSeat) {
         applyActiveSeat(activeSeat);
       }
     });
 
+    if (!observer.start()) {
+      engine = null;
+      overlay = null;
+      observer = null;
+      return false;
+    }
+
+    window.__bboTimerInitialized = true;
+
     // Mount and start
     overlay.mount();
-    observer.start();
     engine.start();
 
     return true;
