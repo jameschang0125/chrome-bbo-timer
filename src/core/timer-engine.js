@@ -9,6 +9,7 @@ class TimerEngine {
   constructor() {
     this.totalElapsed = TimerEngine.createElapsed();
     this.currentDealElapsed = TimerEngine.createElapsed();
+    this.lastActionElapsed = TimerEngine.createElapsed();
     this.dealHistory = [];
     this.activeSeat = null;
     this._turnStart = null;
@@ -33,9 +34,10 @@ class TimerEngine {
    * @param {string|null} seat — one of N, E, S, W, or null to pause
    */
   setActive(seat) {
-    this._accumulate();
+    this._accumulate(true);
     this.activeSeat = seat;
     this._turnStart = seat ? Date.now() : null;
+    this._emitTick();
   }
 
   /**
@@ -52,6 +54,7 @@ class TimerEngine {
     }
 
     this.currentDealElapsed = TimerEngine.createElapsed();
+    this.lastActionElapsed = TimerEngine.createElapsed();
     this.activeSeat = null;
     this._turnStart = null;
     this._emitTick();
@@ -63,6 +66,7 @@ class TimerEngine {
   reset() {
     this.totalElapsed = TimerEngine.createElapsed();
     this.currentDealElapsed = TimerEngine.createElapsed();
+    this.lastActionElapsed = TimerEngine.createElapsed();
     this.dealHistory = [];
     this.activeSeat = null;
     this._turnStart = null;
@@ -95,14 +99,17 @@ class TimerEngine {
   snapshot() {
     const totals = { ...this.totalElapsed };
     const currentDeal = { ...this.currentDealElapsed };
+    const actionElapsed = { ...this.lastActionElapsed };
     if (this.activeSeat && this._turnStart) {
       const inFlight = Date.now() - this._turnStart;
       totals[this.activeSeat] += inFlight;
       currentDeal[this.activeSeat] += inFlight;
+      actionElapsed[this.activeSeat] = inFlight;
     }
     return {
       totals,
       currentDeal,
+      actionElapsed,
       dealHistory: this.dealHistory.map((deal) => ({
         label: deal.label,
         elapsed: { ...deal.elapsed }
@@ -111,11 +118,14 @@ class TimerEngine {
   }
 
   /** @private */
-  _accumulate() {
+  _accumulate(finalizeAction = false) {
     if (this.activeSeat && this._turnStart) {
       const elapsed = Date.now() - this._turnStart;
       this.totalElapsed[this.activeSeat] += elapsed;
       this.currentDealElapsed[this.activeSeat] += elapsed;
+      if (finalizeAction) {
+        this.lastActionElapsed[this.activeSeat] = elapsed;
+      }
       this._turnStart = Date.now();
     }
   }

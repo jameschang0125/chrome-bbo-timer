@@ -25,6 +25,7 @@ class Overlay {
     this._state = {
       totals: TimerEngine.createElapsed(),
       currentDeal: TimerEngine.createElapsed(),
+      actionElapsed: TimerEngine.createElapsed(),
       dealHistory: []
     };
     this._debugState = {
@@ -183,7 +184,7 @@ class Overlay {
 
   /**
    * Update displayed times, active highlight, and popup contents.
-   * @param {{ totals: Record<string, number>, currentDeal: Record<string, number>, dealHistory: Array<{label: string|null, elapsed: Record<string, number>}> }} state
+   * @param {{ totals: Record<string, number>, currentDeal: Record<string, number>, actionElapsed: Record<string, number>, dealHistory: Array<{label: string|null, elapsed: Record<string, number>}> }} state
    * @param {string|null} activeSeat
    */
   update(state, activeSeat) {
@@ -193,7 +194,8 @@ class Overlay {
       const cell = this._cells[seat];
       if (!cell) continue;
       const time = Overlay.formatTime(state.totals[seat] || 0);
-      cell.textContent = `${seat} ${time}`;
+      const actionTime = Overlay.formatTime(state.actionElapsed[seat] || 0);
+      cell.textContent = `${seat} ${time} (${actionTime})`;
       cell.classList.toggle('active', seat === activeSeat);
     }
 
