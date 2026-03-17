@@ -9,11 +9,25 @@
   const MAX_SEARCH_DEPTH = 10;
   const MAX_KEYS_PER_OBJECT = 80;
   const MAX_ITEMS_PER_ARRAY = 80;
+  const HOOK_MISS_THROTTLE_MS = 5000;
 
   let hookedDealViewer = null;
   let lastDealRef = null;
   let lastBoardNumber = null;
   let dealSequence = 0;
+  let lastHookMissAt = 0;
+  let lastTrafficDealSignature = null;
+  let unparsedInboundDebugCount = 0;
+  const seenInboundEvents = new WeakSet();
+  const trafficState = {
+    tableKey: 0,
+    dealKey: 0,
+    boardNumber: null,
+    tableActive: false,
+    wsHooked: false,
+    wsInCount: 0,
+    wsOutCount: 0
+  };
 
   function isObject(value) {
     return !!value && (typeof value === 'object' || typeof value === 'function');
@@ -49,6 +63,227 @@
     document.dispatchEvent(new CustomEvent(DEBUG_EVENT_NAME, {
       detail: { source: 'page-bridge', type, ...detail }
     }));
+  }
+
+  function extractMessageType(text) {
+    if (typeof text !== 'string' || !text.length) return null;
+    const token = text.split('\x01', 1)[0].trim();
+    if (/^[a-z0-9_]+$/i.test(token)) {
+      return token;
+    }
+    const match = text.match(/\b([cs]s_[a-z_]+)\b/i);
+    return match ? match[1] : null;
+  }
+
+  function extractBoardNumberFromTraffic(text) {
+    if (typeof text !== 'string') return null;
+    const match = text.match(/(?:^|\x01)(?:boardnumber|board_num|board)=([0-9]+)/i);
+    return match ? Number.parseInt(match[1], 10) : null;
+  }
+
+  function summarizeTraffic(text) {
+    if (typeof text !== 'string') return '';
+    return text.replace(/\x01/g, ' | ').slice(0, 120);
+  }
+
+  function decodeWsData(data) {
+    if (typeof data === 'string') {
+      return Promise.resolve(data);
+    }
+
+    if (data instanceof ArrayBuffer) {
+      return Promise.resolve(new TextDecoder().decode(new Uint8Array(data)));
+    }
+
+    if (ArrayBuffer.isView(data)) {
+      return Promise.resolve(new TextDecoder().decode(data));
+    }
+
+    if (data && typeof data.text === 'function') {
+      return data.text();
+    }
+
+    return Promise.resolve(null);
+  }
+
+  function describeWsData(data) {
+    if (typeof data === 'string') {
+      return { kind: 'string', size: data.length };
+    }
+    if (data instanceof ArrayBuffer) {
+      return { kind: 'ArrayBuffer', size: data.byteLength };
+    }
+    if (ArrayBuffer.isView(data)) {
+      return { kind: data.constructor?.name || 'TypedArray', size: data.byteLength };
+    }
+    if (data && typeof data.size === 'number') {
+      return { kind: data.constructor?.name || 'BlobLike', size: data.size };
+    }
+    return { kind: data?.constructor?.name || typeof data, size: null };
+  }
+
+  function processInboundEvent(event) {
+    const canMemoize = !!event && (typeof event === 'object' || typeof event === 'function');
+    if (canMemoize) {
+      if (seenInboundEvents.has(event)) {
+        return;
+      }
+      seenInboundEvents.add(event);
+    }
+
+    const meta = describeWsData(event.data);
+    decodeWsData(event.data).then((text) => {
+      if (text) {
+        handleTraffic('in', text);
+      } else {
+        emitDebug('ws-in-raw', meta);
+      }
+    }).catch(() => {});
+  }
+
+  function publishTrafficState() {
+    publishState();
+  }
+
+  function markTableChange() {
+    trafficState.tableKey += 1;
+    trafficState.boardNumber = null;
+    lastTrafficDealSignature = null;
+  }
+
+  function registerTrafficDeal(boardNumber) {
+    const signature = `${trafficState.tableKey || 0}:${boardNumber ?? 'unknown'}`;
+    if (signature === lastTrafficDealSignature) {
+      return false;
+    }
+
+    lastTrafficDealSignature = signature;
+    trafficState.dealKey += 1;
+    trafficState.tableActive = true;
+    if (Number.isInteger(boardNumber)) {
+      trafficState.boardNumber = boardNumber;
+    }
+    return true;
+  }
+
+  function handleTraffic(direction, text) {
+    if (direction === 'in') {
+      trafficState.wsInCount += 1;
+    } else {
+      trafficState.wsOutCount += 1;
+    }
+
+    const messageType = extractMessageType(text);
+    if (!messageType) {
+      if (direction === 'in' && unparsedInboundDebugCount < 5) {
+        unparsedInboundDebugCount += 1;
+        emitDebug('ws-in-unparsed', {
+          preview: summarizeTraffic(text)
+        });
+      }
+      return;
+    }
+
+    const boardNumber = extractBoardNumberFromTraffic(text);
+    const interesting = /deal|table|stand|leave|spec/i.test(messageType);
+    if (interesting) {
+      emitDebug(`ws-${direction}`, {
+        messageType,
+        boardNumber,
+        preview: summarizeTraffic(text)
+      });
+    }
+
+    if (messageType === 'sc_deal') {
+      if (registerTrafficDeal(boardNumber)) {
+        publishTrafficState();
+      }
+      return;
+    }
+
+    if (messageType === 'sc_table_open_complete') {
+      trafficState.tableActive = true;
+      publishTrafficState();
+      return;
+    }
+
+    if (
+      messageType === 'cs_leave_table' ||
+      messageType === 'sc_table_close' ||
+      messageType === 'sc_hint_table_will_close'
+    ) {
+      trafficState.tableActive = false;
+      publishTrafficState();
+      return;
+    }
+
+    if (messageType === 'cs_spec_table') {
+      markTableChange();
+      trafficState.tableActive = true;
+      publishTrafficState();
+    }
+  }
+
+  function hookWebSocketTraffic() {
+    if (window.__bboTimerWebSocketHooked || typeof window.WebSocket !== 'function') {
+      return;
+    }
+
+    const NativeWebSocket = window.WebSocket;
+    const nativeSend = NativeWebSocket.prototype.send;
+
+    class HookedWebSocket extends NativeWebSocket {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener('message', (event) => {
+          processInboundEvent(event);
+        });
+      }
+    }
+
+    HookedWebSocket.prototype.send = function (data) {
+      decodeWsData(data).then((text) => {
+        if (text) {
+          handleTraffic('out', text);
+        }
+      }).catch(() => {});
+      return nativeSend.call(this, data);
+    };
+
+    window.WebSocket = HookedWebSocket;
+    window.__bboTimerWebSocketHooked = true;
+    trafficState.wsHooked = true;
+    emitDebug('ws-hook-attached');
+    publishTrafficState();
+
+    const onMessageDescriptor = Object.getOwnPropertyDescriptor(NativeWebSocket.prototype, 'onmessage');
+    if (onMessageDescriptor?.set && !NativeWebSocket.prototype.__bboTimerOnMessageWrapped) {
+      Object.defineProperty(HookedWebSocket.prototype, 'onmessage', {
+        configurable: true,
+        enumerable: onMessageDescriptor.enumerable ?? true,
+        get() {
+          return onMessageDescriptor.get ? onMessageDescriptor.get.call(this) : null;
+        },
+        set(handler) {
+          if (typeof handler !== 'function') {
+            if (onMessageDescriptor.set) {
+              onMessageDescriptor.set.call(this, handler);
+            }
+            return;
+          }
+
+          const wrapped = (event) => {
+            processInboundEvent(event);
+            return handler.call(this, event);
+          };
+
+          if (onMessageDescriptor.set) {
+            onMessageDescriptor.set.call(this, wrapped);
+          }
+        }
+      });
+      HookedWebSocket.prototype.__bboTimerOnMessageWrapped = true;
+    }
   }
 
   function getNgContext(element) {
@@ -204,7 +439,11 @@
     const dealViewer = findDealViewer();
     if (!dealViewer || dealViewer === hookedDealViewer || dealViewer.__bboTimerDealHooked) {
       if (!dealViewer) {
-        emitDebug('hook-search-miss', { roots: getSearchRoots().length });
+        const now = Date.now();
+        if (now - lastHookMissAt >= HOOK_MISS_THROTTLE_MS) {
+          lastHookMissAt = now;
+          emitDebug('hook-search-miss', { roots: getSearchRoots().length });
+        }
       }
       return;
     }
@@ -254,20 +493,32 @@
     ensureDealHook();
 
     const deal = findDeal();
-    if (!deal) return null;
+    const hasTrafficState = (
+      trafficState.wsHooked ||
+      trafficState.wsInCount > 0 ||
+      trafficState.wsOutCount > 0 ||
+      trafficState.tableActive ||
+      trafficState.dealKey > 0
+    );
+    if (!deal && !hasTrafficState) return null;
 
-    const boardNumber = getBoardNumber(deal);
-    if (dealSequence === 0 || deal !== lastDealRef || boardNumber !== lastBoardNumber) {
+    const boardNumber = getBoardNumber(deal) ?? trafficState.boardNumber;
+    if (deal && (dealSequence === 0 || deal !== lastDealRef || boardNumber !== lastBoardNumber)) {
       registerDeal(deal);
     }
 
     return {
-      dealKey: dealSequence,
+      tableKey: trafficState.tableKey,
+      dealKey: trafficState.dealKey || dealSequence,
       boardNumber,
-      whosTurn: deal.whosTurn,
-      declarer: deal.declarer,
-      dummy: deal.dummy,
-      currentTrick: deal.currentTrick,
+      whosTurn: deal?.whosTurn ?? null,
+      declarer: deal?.declarer ?? null,
+      dummy: deal?.dummy ?? null,
+      currentTrick: deal?.currentTrick ?? null,
+      tableActive: trafficState.tableActive,
+      wsHooked: trafficState.wsHooked,
+      wsInCount: trafficState.wsInCount,
+      wsOutCount: trafficState.wsOutCount,
       nameBarSeats: getNameBarSeats()
     };
   }
@@ -297,6 +548,7 @@
     document.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: payload }));
   }
 
+  hookWebSocketTraffic();
   publishState();
   setInterval(publishState, 500);
 })();

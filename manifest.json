@@ -7,6 +7,12 @@
   "content_scripts": [
     {
       "matches": ["*://*.bridgebase.com/*"],
+      "js": ["src/content/bridge-loader.js"],
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["*://*.bridgebase.com/*"],
       "js": [
         "src/core/timer-engine.js",
         "src/ui/overlay.js",
@@ -20,7 +26,9 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["src/content/page-state-bridge.js"],
+      "resources": [
+        "src/content/page-state-bridge.js"
+      ],
       "matches": ["*://*.bridgebase.com/*"]
     }
   ],

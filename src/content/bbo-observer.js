@@ -221,15 +221,23 @@ class BBOObserver {
 
   /** @private */
   _getVisibleBoardLabel() {
-    const panels = Array.from(document.querySelectorAll('vul-panel'))
-      .filter((panel) => this._isVisibleNameBar(panel));
-    if (!panels.length) return null;
+    const candidates = Array.from(document.querySelectorAll(
+      'vul-panel, .vulPanelInnerPanelClass, [class*="vulPanelInnerPanelClass"]'
+    )).filter((element) => this._isVisibleNameBar(element));
 
-    const inner = panels[0].querySelector('.vulPanelInnerPanelClass');
-    if (!inner) return null;
+    for (const candidate of candidates) {
+      const inner = candidate.matches('.vulPanelInnerPanelClass, [class*="vulPanelInnerPanelClass"]')
+        ? candidate
+        : candidate.querySelector('.vulPanelInnerPanelClass, [class*="vulPanelInnerPanelClass"]');
 
-    const match = inner.textContent.trim().match(/\d+/);
-    return match ? match[0] : null;
+      const text = inner?.textContent?.trim() || candidate.textContent?.trim() || '';
+      const match = text.match(/\b(\d{1,3})\b/);
+      if (match) {
+        return match[1];
+      }
+    }
+
+    return null;
   }
 
   /** @private */
@@ -280,7 +288,9 @@ class BBOObserver {
     });
 
     this._boardObserver.observe(document.body, {
+      attributes: true,
       childList: true,
+      characterData: true,
       subtree: true
     });
   }

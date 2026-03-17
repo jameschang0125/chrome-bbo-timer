@@ -29,6 +29,7 @@ class Overlay {
     };
     this._debugState = {
       hookAttached: false,
+      wsHookAttached: false,
       latestPageState: null,
       recentEvents: []
     };
@@ -397,7 +398,11 @@ class Overlay {
 
     const latest = this._debugState.latestPageState;
     const summaryLines = [
-      `hook: ${this._debugState.hookAttached ? 'yes' : 'no'}`,
+      `ws: ${this._debugState.wsHookAttached ? 'yes' : 'no'}`,
+      `deal hook: ${this._debugState.hookAttached ? 'yes' : 'no'}`,
+      `table: ${latest?.tableActive === false ? 'inactive' : 'active'}`,
+      `ws frames: ${latest?.wsInCount ?? 0}/${latest?.wsOutCount ?? 0}`,
+      `tableKey: ${latest?.tableKey ?? '-'}`,
       `dealKey: ${latest?.dealKey ?? '-'}`,
       `board: ${latest?.boardNumber ?? '-'}`,
       `turn: ${latest?.whosTurn ?? '-'}`,

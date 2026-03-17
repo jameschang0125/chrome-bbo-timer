@@ -20,11 +20,13 @@
   let latestPageState = null;
   let lastObservedSeat = null;
   let lastAppliedSeat = null;
+  let currentTableKey = null;
   let currentDealKey = null;
   let currentDealLabel = null;
   let bootObserver = null;
   const debugState = {
     hookAttached: false,
+    wsHookAttached: false,
     latestPageState: null,
     recentEvents: []
   };
@@ -64,6 +66,26 @@
       : null;
   }
 
+  function getDebugPageState() {
+    if (!debugState.latestPageState) {
+      debugState.latestPageState = {
+        wsHooked: false,
+        wsInCount: 0,
+        wsOutCount: 0,
+        tableActive: false,
+        tableKey: null,
+        dealKey: null,
+        boardNumber: null,
+        whosTurn: null,
+        declarer: null,
+        dummy: null,
+        currentTrick: null
+      };
+    }
+
+    return debugState.latestPageState;
+  }
+
   function syncSeatMapping() {
     if (!observer || !latestPageState?.nameBarSeats) return;
 
@@ -92,6 +114,20 @@
   }
 
   function syncDealBoundary() {
+    const nextTableKey = latestPageState?.tableKey;
+    if (nextTableKey) {
+      if (currentTableKey === null) {
+        currentTableKey = nextTableKey;
+      } else if (nextTableKey !== currentTableKey) {
+        pushDebug('table-boundary', `${currentTableKey} -> ${nextTableKey}`);
+        finishCurrentDeal();
+        currentTableKey = nextTableKey;
+        currentDealKey = latestPageState?.dealKey || null;
+        currentDealLabel = getBoardLabel(latestPageState);
+        return;
+      }
+    }
+
     const nextDealKey = latestPageState?.dealKey;
     if (!nextDealKey) return;
 
@@ -164,6 +200,7 @@
     });
 
     observer.onBoardChange((boardLabel) => {
+      if (latestPageState?.dealKey) return;
       pushDebug('observer-board-change', boardLabel || '-');
       finishCurrentDeal();
       currentDealKey = null;
@@ -172,6 +209,7 @@
 
     // Fallback deal boundary when BBO swaps boards without a clean page-state key.
     observer.onNewBoard(() => {
+      if (latestPageState?.dealKey) return;
       pushDebug('observer-new-board', getBoardLabel(latestPageState) || '-');
       finishCurrentDeal();
       currentDealKey = null;
@@ -190,6 +228,7 @@
       lastAppliedSeat = null;
       pushDebug('reset');
       engine.reset();
+      currentTableKey = latestPageState?.tableKey || currentTableKey;
       currentDealKey = latestPageState?.dealKey || null;
       currentDealLabel = getBoardLabel(latestPageState);
 
@@ -243,8 +282,11 @@
   }
 
   document.addEventListener(PAGE_STATE_EVENT, (event) => {
-    latestPageState = event.detail;
-    debugState.latestPageState = event.detail;
+    const pageState = getDebugPageState();
+    Object.assign(pageState, event.detail);
+    latestPageState = { ...pageState };
+    debugState.latestPageState = latestPageState;
+    debugState.wsHookAttached = !!latestPageState.wsHooked;
     syncSeatMapping();
     syncDealBoundary();
 
@@ -252,14 +294,66 @@
       overlay.setDebugState(debugState);
     }
 
-    if (engine && lastObservedSeat !== null) {
+    if (engine && latestPageState?.tableActive === false) {
+      applyActiveSeat(null);
+    } else if (engine && lastObservedSeat !== null) {
       applyActiveSeat(lastObservedSeat);
     }
   });
 
   document.addEventListener(DEBUG_EVENT, (event) => {
+    const pageState = getDebugPageState();
+
     if (event.detail.type === 'hook-attached') {
       debugState.hookAttached = true;
+    } else if (event.detail.type === 'ws-hook-attached') {
+      debugState.wsHookAttached = true;
+      pageState.wsHooked = true;
+    } else if (event.detail.type === 'ws-in') {
+      pageState.wsInCount = (pageState.wsInCount || 0) + 1;
+    } else if (event.detail.type === 'ws-out') {
+      pageState.wsOutCount = (pageState.wsOutCount || 0) + 1;
+    }
+
+    const messageType = event.detail.messageType;
+    if (messageType === 'cs_leave_table') {
+      pageState.tableActive = false;
+      if (engine) {
+        applyActiveSeat(null);
+      }
+    } else if (messageType === 'cs_spec_table' && !latestPageState?.tableKey) {
+      const nextTableKey = (currentTableKey || 0) + 1;
+      if (currentTableKey !== null) {
+        pushDebug('table-boundary', `${currentTableKey} -> ${nextTableKey}`);
+        finishCurrentDeal();
+      }
+      currentTableKey = nextTableKey;
+      currentDealKey = null;
+      currentDealLabel = null;
+      pageState.tableKey = nextTableKey;
+      pageState.tableActive = true;
+    } else if (messageType === 'sc_table_open_complete') {
+      pageState.tableActive = true;
+    } else if (messageType === 'sc_deal' && !latestPageState?.dealKey) {
+      const nextDealKey = (currentDealKey || 0) + 1;
+      if (currentDealKey !== null) {
+        pushDebug('deal-boundary', `${currentDealKey} -> ${nextDealKey}`);
+        finishCurrentDeal();
+      }
+      currentDealKey = nextDealKey;
+      pageState.dealKey = nextDealKey;
+      if (event.detail.boardNumber !== null && event.detail.boardNumber !== undefined) {
+        pageState.boardNumber = event.detail.boardNumber;
+        currentDealLabel = String(event.detail.boardNumber);
+      }
+    }
+
+    if (overlay) {
+      overlay.setDebugState(debugState);
+    }
+
+    if (event.detail.type === 'page-state') {
+      return;
     }
 
     const detail = Object.entries(event.detail)
