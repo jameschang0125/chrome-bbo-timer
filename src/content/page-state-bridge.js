@@ -5,11 +5,12 @@
   window.__bboTimerPageBridgeLoaded = true;
 
   const EVENT_NAME = 'bbo-timer:page-state';
-  const MAX_SEARCH_DEPTH = 6;
-  const MAX_KEYS_PER_OBJECT = 40;
+  const DEBUG_EVENT_NAME = 'bbo-timer:debug';
+  const MAX_SEARCH_DEPTH = 10;
+  const MAX_KEYS_PER_OBJECT = 80;
   const MAX_ITEMS_PER_ARRAY = 80;
 
-  let cachedDeal = null;
+  let hookedDealViewer = null;
   let lastDealRef = null;
   let lastBoardNumber = null;
   let dealSequence = 0;
@@ -40,6 +41,16 @@
     );
   }
 
+  function getBoardNumber(deal) {
+    return Number.isInteger(deal?.boardNumber) ? deal.boardNumber : null;
+  }
+
+  function emitDebug(type, detail = {}) {
+    document.dispatchEvent(new CustomEvent(DEBUG_EVENT_NAME, {
+      detail: { source: 'page-bridge', type, ...detail }
+    }));
+  }
+
   function getNgContext(element) {
     if (!element) return null;
 
@@ -50,6 +61,21 @@
     }
 
     return null;
+  }
+
+  function addContextFromAncestors(element, roots, seenContexts) {
+    let current = element;
+    let depth = 0;
+
+    while (current && depth < 12) {
+      const context = getNgContext(current);
+      if (context && !seenContexts.has(context)) {
+        seenContexts.add(context);
+        roots.push(context);
+      }
+      current = current.parentElement;
+      depth += 1;
+    }
   }
 
   function getGraphChildren(value) {
@@ -119,33 +145,86 @@
     return null;
   }
 
-  function findDeal() {
-    if (isDealLike(cachedDeal)) {
-      return cachedDeal;
-    }
-
+  function getSearchRoots() {
     const roots = [];
-    const appRoot = document.querySelector('app-root');
-    const nameBarHosts = Array.from(document.querySelectorAll('name-bar')).slice(0, 4);
+    const seenContexts = new WeakSet();
+    const appCandidates = [
+      document.querySelector('app-root'),
+      document.getElementById('appRoot'),
+      document.getElementById('bbo_app'),
+      document.body
+    ].filter(Boolean);
+    const nameBars = Array.from(document.querySelectorAll('.nameBarClass')).slice(0, 8);
+    const nameBarHosts = Array.from(document.querySelectorAll('name-bar')).slice(0, 8);
 
-    if (appRoot) {
-      roots.push(getNgContext(appRoot));
-    }
-    for (const host of nameBarHosts) {
-      roots.push(getNgContext(host));
+    for (const element of [...appCandidates, ...nameBarHosts, ...nameBars]) {
+      addContextFromAncestors(element, roots, seenContexts);
     }
 
+    return roots;
+  }
+
+  function findDeal() {
+    const roots = getSearchRoots();
     const holder = findInGraph(roots, (value) => {
       return isDealLike(value) || isDealLike(value.deal) || isDealLike(value.game?.deal);
     });
 
     if (!holder) {
-      cachedDeal = null;
       return null;
     }
 
-    cachedDeal = isDealLike(holder) ? holder : holder.deal || holder.game?.deal || null;
-    return cachedDeal;
+    return isDealLike(holder) ? holder : holder.deal || holder.game?.deal || null;
+  }
+
+  function findDealViewer() {
+    const roots = getSearchRoots();
+    return findInGraph(roots, (value) => {
+      return (
+        isObject(value) &&
+        typeof value.newDealRequest === 'function' &&
+        typeof value.dealBlastCompleteRequest === 'function'
+      );
+    });
+  }
+
+  function registerDeal(deal) {
+    const boardNumber = getBoardNumber(deal);
+    if (deal === lastDealRef && boardNumber === lastBoardNumber && dealSequence > 0) {
+      return;
+    }
+
+    dealSequence += 1;
+    lastDealRef = deal;
+    lastBoardNumber = boardNumber;
+    emitDebug('register-deal', { dealKey: dealSequence, boardNumber });
+  }
+
+  function ensureDealHook() {
+    const dealViewer = findDealViewer();
+    if (!dealViewer || dealViewer === hookedDealViewer || dealViewer.__bboTimerDealHooked) {
+      if (!dealViewer) {
+        emitDebug('hook-search-miss', { roots: getSearchRoots().length });
+      }
+      return;
+    }
+
+    const originalNewDealRequest = dealViewer.newDealRequest;
+    if (typeof originalNewDealRequest !== 'function') {
+      return;
+    }
+
+    dealViewer.newDealRequest = function (...args) {
+      registerDeal(args[0]);
+      const result = originalNewDealRequest.apply(this, args);
+      emitDebug('new-deal-request', { boardNumber: getBoardNumber(args[0]) });
+      publishState();
+      return result;
+    };
+
+    dealViewer.__bboTimerDealHooked = true;
+    hookedDealViewer = dealViewer;
+    emitDebug('hook-attached');
   }
 
   function findNameBarSeat(host) {
@@ -172,14 +251,14 @@
   }
 
   function buildPayload() {
+    ensureDealHook();
+
     const deal = findDeal();
     if (!deal) return null;
 
-    const boardNumber = Number.isInteger(deal.boardNumber) ? deal.boardNumber : null;
-    if (deal !== lastDealRef || boardNumber !== lastBoardNumber) {
-      dealSequence += 1;
-      lastDealRef = deal;
-      lastBoardNumber = boardNumber;
+    const boardNumber = getBoardNumber(deal);
+    if (dealSequence === 0 || deal !== lastDealRef || boardNumber !== lastBoardNumber) {
+      registerDeal(deal);
     }
 
     return {
@@ -206,9 +285,18 @@
     }
 
     lastPayload = payload;
+    emitDebug('page-state', {
+      dealKey: payload.dealKey,
+      boardNumber: payload.boardNumber,
+      whosTurn: payload.whosTurn,
+      declarer: payload.declarer,
+      dummy: payload.dummy,
+      currentTrick: payload.currentTrick,
+      hookAttached: !!hookedDealViewer
+    });
     document.dispatchEvent(new CustomEvent(EVENT_NAME, { detail: payload }));
   }
 
   publishState();
-  setInterval(publishState, 200);
+  setInterval(publishState, 500);
 })();

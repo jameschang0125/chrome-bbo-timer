@@ -10,7 +10,9 @@
   if (window.__bboTimerInitialized) return;
 
   const PAGE_STATE_EVENT = 'bbo-timer:page-state';
+  const DEBUG_EVENT = 'bbo-timer:debug';
   const SEAT_LABELS = ['N', 'E', 'S', 'W'];
+  const MAX_DEBUG_EVENTS = 20;
 
   let engine = null;
   let overlay = null;
@@ -21,6 +23,11 @@
   let currentDealKey = null;
   let currentDealLabel = null;
   let bootObserver = null;
+  const debugState = {
+    hookAttached: false,
+    latestPageState: null,
+    recentEvents: []
+  };
 
   function injectPageBridge() {
     if (window.__bboTimerPageBridgeInjected || !document.documentElement) return;
@@ -35,6 +42,20 @@
 
   function seatIdToLabel(seatId) {
     return Number.isInteger(seatId) ? SEAT_LABELS[seatId] || null : null;
+  }
+
+  function pushDebug(type, detail = '', source = 'content') {
+    debugState.recentEvents.unshift({
+      ts: new Date().toLocaleTimeString(),
+      source,
+      type,
+      detail
+    });
+    debugState.recentEvents = debugState.recentEvents.slice(0, MAX_DEBUG_EVENTS);
+    window.__bboTimerDebug = debugState;
+    if (overlay) {
+      overlay.setDebugState(debugState);
+    }
   }
 
   function getBoardLabel(pageState) {
@@ -83,21 +104,27 @@
     }
 
     if (nextDealKey !== currentDealKey) {
-      if (engine) {
-        engine.finishDeal(currentDealLabel);
-      }
-      lastAppliedSeat = null;
+      pushDebug('deal-boundary', `${currentDealKey || '-'} -> ${nextDealKey}`);
+      finishCurrentDeal();
       currentDealKey = nextDealKey;
       currentDealLabel = nextDealLabel;
-
-      if (engine && lastObservedSeat) {
-        applyActiveSeat(lastObservedSeat);
-      }
       return;
     }
 
     if (nextDealLabel !== null) {
       currentDealLabel = nextDealLabel;
+    }
+  }
+
+  function finishCurrentDeal() {
+    if (!engine) return;
+
+    pushDebug('finish-deal', currentDealLabel || '-');
+    engine.finishDeal(currentDealLabel);
+    lastAppliedSeat = null;
+
+    if (lastObservedSeat) {
+      applyActiveSeat(lastObservedSeat);
     }
   }
 
@@ -109,6 +136,7 @@
     const resolvedSeat = resolveActingSeat(seat);
     if (resolvedSeat !== lastAppliedSeat) {
       lastAppliedSeat = resolvedSeat;
+      pushDebug('active-seat', `${seat || '-'} -> ${resolvedSeat || '-'}`);
       engine.setActive(resolvedSeat);
     }
   }
@@ -135,6 +163,21 @@
       applyActiveSeat(seat);
     });
 
+    observer.onBoardChange((boardLabel) => {
+      pushDebug('observer-board-change', boardLabel || '-');
+      finishCurrentDeal();
+      currentDealKey = null;
+      currentDealLabel = boardLabel || getBoardLabel(latestPageState);
+    });
+
+    // Fallback deal boundary when BBO swaps boards without a clean page-state key.
+    observer.onNewBoard(() => {
+      pushDebug('observer-new-board', getBoardLabel(latestPageState) || '-');
+      finishCurrentDeal();
+      currentDealKey = null;
+      currentDealLabel = getBoardLabel(latestPageState);
+    });
+
     // Wire: engine ticks → overlay updates display
     engine.onTick((state, activeSeat) => {
       overlay.update(state, activeSeat);
@@ -145,6 +188,7 @@
       const activeSeat = lastObservedSeat;
       lastObservedSeat = null;
       lastAppliedSeat = null;
+      pushDebug('reset');
       engine.reset();
       currentDealKey = latestPageState?.dealKey || null;
       currentDealLabel = getBoardLabel(latestPageState);
@@ -162,10 +206,13 @@
     }
 
     window.__bboTimerInitialized = true;
+    window.__bboTimerDebug = debugState;
 
     // Mount and start
     overlay.mount();
+    overlay.setDebugState(debugState);
     engine.start();
+    pushDebug('init-complete');
 
     return true;
   }
@@ -197,12 +244,30 @@
 
   document.addEventListener(PAGE_STATE_EVENT, (event) => {
     latestPageState = event.detail;
+    debugState.latestPageState = event.detail;
     syncSeatMapping();
     syncDealBoundary();
+
+    if (overlay) {
+      overlay.setDebugState(debugState);
+    }
 
     if (engine && lastObservedSeat !== null) {
       applyActiveSeat(lastObservedSeat);
     }
+  });
+
+  document.addEventListener(DEBUG_EVENT, (event) => {
+    if (event.detail.type === 'hook-attached') {
+      debugState.hookAttached = true;
+    }
+
+    const detail = Object.entries(event.detail)
+      .filter(([key]) => key !== 'source' && key !== 'type')
+      .map(([key, value]) => `${key}=${value}`)
+      .join(' ');
+
+    pushDebug(event.detail.type, detail, event.detail.source || 'page-bridge');
   });
 
   injectPageBridge();

@@ -27,11 +27,13 @@ class BBOObserver {
   constructor() {
     this._onActiveChange = null;
     this._onNewBoard = null;
+    this._onBoardChange = null;
     this._observers = [];
     this._boardObserver = null;
     this._nameBars = [];
     this._seatPositions = [...BBOObserver.SEAT_POSITIONS];
     this._hasTable = false;
+    this._boardLabel = null;
   }
 
   /**
@@ -46,6 +48,13 @@ class BBOObserver {
    */
   onNewBoard(fn) {
     this._onNewBoard = fn;
+  }
+
+  /**
+   * @param {(boardLabel: string|null) => void} fn — called when board/table signature changes
+   */
+  onBoardChange(fn) {
+    this._onBoardChange = fn;
   }
 
   /**
@@ -93,6 +102,7 @@ class BBOObserver {
 
   /** @private */
   _syncNameBars() {
+    const boardLabel = this._getVisibleBoardLabel();
     const nextNameBars = Array.from(document.querySelectorAll('.nameBarClass'))
       .filter((bar) => this._isVisibleNameBar(bar))
       .slice(0, 4);
@@ -100,17 +110,20 @@ class BBOObserver {
       this._disconnectNameBarObservers();
       this._nameBars = [];
       this._hasTable = false;
+      this._boardLabel = null;
       return false;
     }
 
     if (this._hasSameNameBars(nextNameBars)) {
       this._hasTable = true;
+      this._boardLabel = boardLabel || this._boardLabel;
       return true;
     }
 
     this._disconnectNameBarObservers();
     this._nameBars = nextNameBars;
     this._hasTable = true;
+    this._boardLabel = boardLabel;
 
     // Observe class/style changes on each name bar.
     this._nameBars.forEach((bar) => {
@@ -207,17 +220,52 @@ class BBOObserver {
   }
 
   /** @private */
+  _getVisibleBoardLabel() {
+    const panels = Array.from(document.querySelectorAll('vul-panel'))
+      .filter((panel) => this._isVisibleNameBar(panel));
+    if (!panels.length) return null;
+
+    const inner = panels[0].querySelector('.vulPanelInnerPanelClass');
+    if (!inner) return null;
+
+    const match = inner.textContent.trim().match(/\d+/);
+    return match ? match[0] : null;
+  }
+
+  /** @private */
+  _getTableSignature() {
+    if (!this._hasTable || !this._boardLabel || this._nameBars.length < 4) {
+      return null;
+    }
+
+    const names = this._nameBars
+      .slice(0, 4)
+      .map((bar) => bar.textContent.replace(/\s+/g, ' ').trim())
+      .join('|');
+
+    return `${this._boardLabel}|${names}`;
+  }
+
+  /** @private */
   _startBoardObserver() {
     let dealEndVisible = !!document.querySelector('.deal-end-panel');
     let hadTable = this._hasTable;
+    let lastSignature = this._getTableSignature();
 
     this._boardObserver = new MutationObserver(() => {
       const hasTable = this._syncNameBars();
       const nowVisible = !!document.querySelector('.deal-end-panel');
+      const nextSignature = this._getTableSignature();
 
       // New board: panel was visible and disappeared while we stayed at a table.
       if (hadTable && hasTable && dealEndVisible && !nowVisible) {
         if (this._onNewBoard) this._onNewBoard();
+      }
+
+      if (nextSignature && lastSignature && nextSignature !== lastSignature) {
+        if (this._onBoardChange) {
+          this._onBoardChange(this._boardLabel);
+        }
       }
 
       if (hadTable && !hasTable && this._onActiveChange) {
@@ -226,6 +274,9 @@ class BBOObserver {
 
       dealEndVisible = nowVisible;
       hadTable = hasTable;
+      if (nextSignature) {
+        lastSignature = nextSignature;
+      }
     });
 
     this._boardObserver.observe(document.body, {

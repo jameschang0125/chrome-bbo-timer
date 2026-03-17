@@ -9,18 +9,28 @@ class Overlay {
     this._el = null;
     this._cells = {};
     this._expandBtn = null;
+    this._debugBtn = null;
     this._popup = null;
     this._popupTitle = null;
     this._popupMeta = null;
     this._popupList = null;
+    this._debugPanel = null;
+    this._debugSummary = null;
+    this._debugList = null;
     this._onReset = null;
     this._dragState = null;
     this._selectedSeat = null;
     this._showAllDeals = false;
+    this._showDebug = false;
     this._state = {
       totals: TimerEngine.createElapsed(),
       currentDeal: TimerEngine.createElapsed(),
       dealHistory: []
+    };
+    this._debugState = {
+      hookAttached: false,
+      latestPageState: null,
+      recentEvents: []
     };
     this._outsideClickHandler = (e) => {
       if (!this._el || this._el.contains(e.target)) return;
@@ -77,6 +87,19 @@ class Overlay {
     });
     overlay.appendChild(expandBtn);
 
+    const debugBtn = document.createElement('button');
+    debugBtn.type = 'button';
+    debugBtn.id = 'bbo-timer-debug-toggle';
+    debugBtn.textContent = 'D';
+    debugBtn.title = 'Toggle debug';
+    debugBtn.dataset.bboClickable = 'true';
+    debugBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this._showDebug = !this._showDebug;
+      this._renderDebugPanel();
+    });
+    overlay.appendChild(debugBtn);
+
     const resetBtn = document.createElement('button');
     resetBtn.id = 'bbo-timer-reset';
     resetBtn.textContent = 'RST';
@@ -105,12 +128,31 @@ class Overlay {
 
     overlay.appendChild(popup);
 
+    const debugPanel = document.createElement('div');
+    debugPanel.id = 'bbo-timer-debug';
+    debugPanel.hidden = true;
+    debugPanel.dataset.bboClickable = 'true';
+
+    const debugSummary = document.createElement('div');
+    debugSummary.className = 'bbo-timer-debug-summary';
+    debugPanel.appendChild(debugSummary);
+
+    const debugList = document.createElement('div');
+    debugList.className = 'bbo-timer-debug-list';
+    debugPanel.appendChild(debugList);
+
+    overlay.appendChild(debugPanel);
+
     this._el = overlay;
     this._expandBtn = expandBtn;
+    this._debugBtn = debugBtn;
     this._popup = popup;
     this._popupTitle = popupTitle;
     this._popupMeta = popupMeta;
     this._popupList = popupList;
+    this._debugPanel = debugPanel;
+    this._debugSummary = debugSummary;
+    this._debugList = debugList;
     this._restorePosition();
     this._initDrag();
     document.body.appendChild(overlay);
@@ -128,10 +170,14 @@ class Overlay {
     this._el = null;
     this._cells = {};
     this._expandBtn = null;
+    this._debugBtn = null;
     this._popup = null;
     this._popupTitle = null;
     this._popupMeta = null;
     this._popupList = null;
+    this._debugPanel = null;
+    this._debugSummary = null;
+    this._debugList = null;
   }
 
   /**
@@ -151,6 +197,16 @@ class Overlay {
     }
 
     this._renderPopup();
+    this._renderDebugPanel();
+  }
+
+  /**
+   * Update debug information shown in the optional debug panel.
+   * @param {{ hookAttached: boolean, latestPageState: object|null, recentEvents: Array<{ts: string, type: string, source?: string, detail?: string}> }} debugState
+   */
+  setDebugState(debugState) {
+    this._debugState = debugState;
+    this._renderDebugPanel();
   }
 
   /**
@@ -326,6 +382,37 @@ class Overlay {
       }
 
       this._popupList.appendChild(row);
+    }
+  }
+
+  /** @private */
+  _renderDebugPanel() {
+    if (!this._debugPanel) return;
+
+    this._debugBtn.classList.toggle('active', this._showDebug);
+    this._debugPanel.hidden = !this._showDebug;
+    if (!this._showDebug) {
+      return;
+    }
+
+    const latest = this._debugState.latestPageState;
+    const summaryLines = [
+      `hook: ${this._debugState.hookAttached ? 'yes' : 'no'}`,
+      `dealKey: ${latest?.dealKey ?? '-'}`,
+      `board: ${latest?.boardNumber ?? '-'}`,
+      `turn: ${latest?.whosTurn ?? '-'}`,
+      `decl: ${latest?.declarer ?? '-'}`,
+      `dummy: ${latest?.dummy ?? '-'}`,
+      `trick: ${latest?.currentTrick ?? '-'}`
+    ];
+    this._debugSummary.textContent = summaryLines.join('\n');
+
+    this._debugList.replaceChildren();
+    for (const event of this._debugState.recentEvents) {
+      const row = document.createElement('div');
+      row.className = 'bbo-timer-debug-row';
+      row.textContent = `${event.ts} ${event.source || 'content'} ${event.type}${event.detail ? ` ${event.detail}` : ''}`;
+      this._debugList.appendChild(row);
     }
   }
 }
