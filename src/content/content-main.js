@@ -199,9 +199,8 @@
       return;
     }
 
-    if (nextDealLabel !== null) {
-      currentDealLabel = nextDealLabel;
-    }
+    // Don't update currentDealLabel mid-deal — the bundled frame may contain
+    // the NEXT board's number before the deal boundary is detected.
   }
 
   function finishCurrentDeal() {
@@ -211,6 +210,12 @@
     engine.finishDeal(currentDealLabel);
     lastAppliedSeat = null;
     openingLeaderDetected = false;
+
+    // Clear stale declarer/dummy so they don't carry into the next deal's bidding
+    if (latestPageState) {
+      latestPageState.declarer = null;
+      latestPageState.dummy = null;
+    }
 
     if (lastObservedSeat) {
       applyActiveSeat(lastObservedSeat);

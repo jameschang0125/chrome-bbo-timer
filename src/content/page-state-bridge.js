@@ -620,16 +620,25 @@
     }
 
     if (messageType === 'sc_deal' || messageType === 'sc_deal_blast_complete') {
+      // New deal: reset play state so stale declarer/dummy don't carry over
+      lastKnownDealState.declarer = null;
+      lastKnownDealState.dummy = null;
+      lastKnownDealState.whosTurn = null;
+
       // Set dealer for live bid tracking and try to resolve any pending auction
       const dealerFromXml = raw.match(/\bdealer="([^"]+)"/i);
       liveAuctionDealer = dealerFromXml ? SEAT_ORDER[seatNameToId(dealerFromXml[1])] : null;
 
       // If we have pending live bids from before the deal message, resolve now
-      if (liveAuctionCalls.length > 0 && liveAuctionDealer && lastKnownDealState.declarer === null) {
+      if (liveAuctionCalls.length > 0 && liveAuctionDealer) {
         tryResolveLiveAuction();
       }
       liveAuctionCalls = [];
-      const cardTags = [...raw.matchAll(/<sc_card_played\b/g)];
+
+      // Count cards AFTER the <sc_deal> tag — cards before it belong to the previous board
+      const dealTagPos = raw.search(/<sc_deal\b/);
+      const afterDeal = dealTagPos >= 0 ? raw.slice(dealTagPos) : raw;
+      const cardTags = [...afterDeal.matchAll(/<sc_card_played\b/g)];
       cardsPlayedInDeal = cardTags.length;
       lastKnownDealState.currentTrick = cardsPlayedInDeal > 0
         ? Math.floor((cardsPlayedInDeal - 1) / 4) : -1;

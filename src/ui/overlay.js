@@ -347,6 +347,19 @@ class Overlay {
     const total = this._state.totals[seat] || 0;
     this._popupTitle.textContent = `${seat} ${Overlay.formatTime(total)}`;
 
+    // Current deal (in progress)
+    const curRow = document.createElement('div');
+    curRow.className = 'bbo-timer-popup-row';
+    const curLabel = document.createElement('span');
+    curLabel.className = 'bbo-timer-popup-label';
+    curLabel.textContent = 'Now -';
+    curRow.appendChild(curLabel);
+    const curValue = document.createElement('span');
+    curValue.className = 'bbo-timer-popup-value';
+    curValue.textContent = Overlay.formatTime(this._state.currentDeal[seat] || 0);
+    curRow.appendChild(curValue);
+    this._popupList.appendChild(curRow);
+
     for (const deal of deals) {
       const row = document.createElement('div');
       row.className = 'bbo-timer-popup-row';
@@ -385,6 +398,21 @@ class Overlay {
 
     this._popupList.appendChild(header);
 
+    // Current deal (in progress)
+    const curRow = document.createElement('div');
+    curRow.className = 'bbo-timer-popup-row bbo-timer-popup-row-all';
+    const curLabel = document.createElement('span');
+    curLabel.className = 'bbo-timer-popup-label';
+    curLabel.textContent = 'Now';
+    curRow.appendChild(curLabel);
+    for (const seat of TimerEngine.SEATS) {
+      const cv = document.createElement('span');
+      cv.className = 'bbo-timer-popup-value';
+      cv.textContent = Overlay.formatTime(this._state.currentDeal[seat] || 0);
+      curRow.appendChild(cv);
+    }
+    this._popupList.appendChild(curRow);
+
     for (const deal of deals) {
       const row = document.createElement('div');
       row.className = 'bbo-timer-popup-row bbo-timer-popup-row-all';
@@ -414,6 +442,8 @@ class Overlay {
     if (this._showAllDeals) {
       const pad = (s, n) => s.padStart(n);
       const lines = [`     ${seats.map((s) => pad(s, 6)).join('')}`];
+      const curTimes = seats.map((s) => pad(ft(this._state.currentDeal[s] || 0), 6)).join('');
+      lines.push(`Now  ${curTimes}`);
       for (const deal of deals) {
         const label = (deal.label || '').padEnd(4);
         const times = seats.map((s) => pad(ft(deal.elapsed[s] || 0), 6)).join('');
@@ -427,6 +457,7 @@ class Overlay {
     if (this._selectedSeat) {
       const seat = this._selectedSeat;
       const lines = [`${seat} ${ft(this._state.totals[seat] || 0)}`];
+      lines.push(`Now - ${ft(this._state.currentDeal[seat] || 0)}`);
       for (const deal of deals) {
         const label = deal.label || '';
         lines.push(`${label ? label + ' - ' : ''}${ft(deal.elapsed[seat] || 0)}`);
