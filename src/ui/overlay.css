@@ -212,3 +212,20 @@
   color: rgba(255, 255, 255, 0.75);
   word-break: break-word;
 }
+
+.bbo-timer-debug-copy {
+  margin-top: 8px;
+  padding: 3px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 4px;
+  background: none;
+  color: rgba(255, 255, 255, 0.7);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.bbo-timer-debug-copy:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}

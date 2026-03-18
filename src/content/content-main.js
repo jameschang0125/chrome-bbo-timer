@@ -12,7 +12,7 @@
   const PAGE_STATE_EVENT = 'bbo-timer:page-state';
   const DEBUG_EVENT = 'bbo-timer:debug';
   const SEAT_LABELS = ['N', 'E', 'S', 'W'];
-  const MAX_DEBUG_EVENTS = 20;
+  const MAX_DEBUG_EVENTS = 40;
 
   let engine = null;
   let overlay = null;
@@ -24,6 +24,7 @@
   let currentDealKey = null;
   let currentDealLabel = null;
   let bootObserver = null;
+  let tableWasEverActive = false;
   const debugState = {
     hookAttached: false,
     wsHookAttached: false,
@@ -31,16 +32,7 @@
     recentEvents: []
   };
 
-  function injectPageBridge() {
-    if (window.__bboTimerPageBridgeInjected || !document.documentElement) return;
 
-    window.__bboTimerPageBridgeInjected = true;
-
-    const script = document.createElement('script');
-    script.src = chrome.runtime.getURL('src/content/page-state-bridge.js');
-    script.onload = () => script.remove();
-    (document.head || document.documentElement).appendChild(script);
-  }
 
   function seatIdToLabel(seatId) {
     return Number.isInteger(seatId) ? SEAT_LABELS[seatId] || null : null;
@@ -53,7 +45,9 @@
       type,
       detail
     });
-    debugState.recentEvents = debugState.recentEvents.slice(0, MAX_DEBUG_EVENTS);
+    if (debugState.recentEvents.length > MAX_DEBUG_EVENTS) {
+      debugState.recentEvents.length = MAX_DEBUG_EVENTS;
+    }
     window.__bboTimerDebug = debugState;
     if (overlay) {
       overlay.setDebugState(debugState);
@@ -86,6 +80,27 @@
     return debugState.latestPageState;
   }
 
+  function mergePageState(current, incoming) {
+    const next = { ...(current || {}) };
+    const stickyKeys = ['whosTurn', 'declarer', 'dummy', 'currentTrick', 'nameBarSeats'];
+
+    for (const [key, value] of Object.entries(incoming || {})) {
+      if (stickyKeys.includes(key) && (value === null || value === undefined)) {
+        continue;
+      }
+      next[key] = value;
+    }
+
+    return next;
+  }
+
+  function clearPlayState(pageState) {
+    pageState.whosTurn = null;
+    pageState.declarer = null;
+    pageState.dummy = null;
+    pageState.currentTrick = null;
+  }
+
   function syncSeatMapping() {
     if (!observer || !latestPageState?.nameBarSeats) return;
 
@@ -95,16 +110,53 @@
     }
   }
 
+  let openingLeaderDetected = false;
+
+  /**
+   * If declarer is unknown when play starts, infer it from the opening lead.
+   * In bridge, the opening leader is to the LEFT of the declarer.
+   * So declarer = the player to the RIGHT of the leader (previous in clockwise order).
+   */
+  function tryInferDeclarerFromLead(leaderSeat) {
+    if (!leaderSeat || !latestPageState) return;
+    if (latestPageState.declarer !== null && latestPageState.declarer !== undefined) return;
+    if (openingLeaderDetected) return;
+
+    const trick = latestPageState.currentTrick;
+    if (trick !== 0 && trick !== null && trick !== undefined) return;
+
+    openingLeaderDetected = true;
+
+    // Leader seat label (e.g., 'N') → seat ID
+    const leaderIdx = SEAT_LABELS.indexOf(leaderSeat);
+    if (leaderIdx < 0) return;
+
+    // Declarer is to the RIGHT of the leader (previous in clockwise N→E→S→W)
+    const declarerIdx = (leaderIdx + 3) % 4;  // -1 mod 4
+    const dummyIdx = (declarerIdx + 2) % 4;   // partner
+
+    // Store directly in latestPageState so resolveActingSeat can use it
+    latestPageState.declarer = declarerIdx;
+    latestPageState.dummy = dummyIdx;
+
+    pushDebug('infer-declarer', `leader=${leaderSeat} -> decl=${SEAT_LABELS[declarerIdx]} dummy=${SEAT_LABELS[dummyIdx]}`);
+  }
+
   function resolveActingSeat(seat) {
     if (!seat || !latestPageState) return seat;
 
+    // Try to infer declarer from opening lead if unknown
+    tryInferDeclarerFromLead(seat);
+
     const dummySeat = seatIdToLabel(latestPageState.dummy);
     const declarerSeat = seatIdToLabel(latestPageState.declarer);
+    const hasPlayRoles = dummySeat && declarerSeat && dummySeat !== declarerSeat;
+    const trickKnown = latestPageState.currentTrick;
+    const canBePlay = trickKnown === null || trickKnown === undefined || trickKnown >= 0;
 
     if (
-      latestPageState.currentTrick >= 0 &&
-      dummySeat &&
-      declarerSeat &&
+      hasPlayRoles &&
+      canBePlay &&
       seat === dummySeat
     ) {
       return declarerSeat;
@@ -158,6 +210,7 @@
     pushDebug('finish-deal', currentDealLabel || '-');
     engine.finishDeal(currentDealLabel);
     lastAppliedSeat = null;
+    openingLeaderDetected = false;
 
     if (lastObservedSeat) {
       applyActiveSeat(lastObservedSeat);
@@ -283,7 +336,8 @@
 
   document.addEventListener(PAGE_STATE_EVENT, (event) => {
     const pageState = getDebugPageState();
-    Object.assign(pageState, event.detail);
+    debugState.latestPageState = mergePageState(pageState, event.detail);
+    Object.assign(pageState, debugState.latestPageState);
     latestPageState = { ...pageState };
     debugState.latestPageState = latestPageState;
     debugState.wsHookAttached = !!latestPageState.wsHooked;
@@ -294,7 +348,11 @@
       overlay.setDebugState(debugState);
     }
 
-    if (engine && latestPageState?.tableActive === false) {
+    if (latestPageState?.tableActive) {
+      tableWasEverActive = true;
+    }
+
+    if (engine && tableWasEverActive && latestPageState?.tableActive === false) {
       applyActiveSeat(null);
     } else if (engine && lastObservedSeat !== null) {
       applyActiveSeat(lastObservedSeat);
@@ -318,6 +376,7 @@
     const messageType = event.detail.messageType;
     if (messageType === 'cs_leave_table') {
       pageState.tableActive = false;
+      clearPlayState(pageState);
       if (engine) {
         applyActiveSeat(null);
       }
@@ -332,6 +391,7 @@
       currentDealLabel = null;
       pageState.tableKey = nextTableKey;
       pageState.tableActive = true;
+      clearPlayState(pageState);
     } else if (messageType === 'sc_table_open_complete') {
       pageState.tableActive = true;
     } else if (messageType === 'sc_deal' && !latestPageState?.dealKey) {
@@ -363,8 +423,6 @@
 
     pushDebug(event.detail.type, detail, event.detail.source || 'page-bridge');
   });
-
-  injectPageBridge();
 
   if (init()) {
     stopWatchingForTable();

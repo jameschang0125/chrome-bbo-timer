@@ -398,21 +398,7 @@ class Overlay {
       return;
     }
 
-    const latest = this._debugState.latestPageState;
-    const summaryLines = [
-      `ws: ${this._debugState.wsHookAttached ? 'yes' : 'no'}`,
-      `deal hook: ${this._debugState.hookAttached ? 'yes' : 'no'}`,
-      `table: ${latest?.tableActive === false ? 'inactive' : 'active'}`,
-      `ws frames: ${latest?.wsInCount ?? 0}/${latest?.wsOutCount ?? 0}`,
-      `tableKey: ${latest?.tableKey ?? '-'}`,
-      `dealKey: ${latest?.dealKey ?? '-'}`,
-      `board: ${latest?.boardNumber ?? '-'}`,
-      `turn: ${latest?.whosTurn ?? '-'}`,
-      `decl: ${latest?.declarer ?? '-'}`,
-      `dummy: ${latest?.dummy ?? '-'}`,
-      `trick: ${latest?.currentTrick ?? '-'}`
-    ];
-    this._debugSummary.textContent = summaryLines.join('\n');
+    this._debugSummary.textContent = this._getDebugSummaryLines().join('\n');
 
     this._debugList.replaceChildren();
     for (const event of this._debugState.recentEvents) {
@@ -421,5 +407,68 @@ class Overlay {
       row.textContent = `${event.ts} ${event.source || 'content'} ${event.type}${event.detail ? ` ${event.detail}` : ''}`;
       this._debugList.appendChild(row);
     }
+
+    if (!this._copyBtn) {
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'bbo-timer-debug-copy';
+      copyBtn.textContent = 'Copy Log';
+      copyBtn.dataset.bboClickable = 'true';
+      copyBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const text = this._buildDebugText();
+        navigator.clipboard.writeText(text).then(() => {
+          copyBtn.textContent = 'Copied!';
+          setTimeout(() => { copyBtn.textContent = 'Copy Log'; }, 1500);
+        }).catch(() => {
+          copyBtn.textContent = 'Failed';
+          setTimeout(() => { copyBtn.textContent = 'Copy Log'; }, 1500);
+        });
+      });
+      this._copyBtn = copyBtn;
+      this._debugPanel.appendChild(copyBtn);
+    }
+  }
+
+  /** @private */
+  static _seatLabel(id) {
+    return id !== null && id !== undefined ? (TimerEngine.SEATS[id] || '?') : '-';
+  }
+
+  /** @private */
+  _getDebugSummaryLines() {
+    const latest = this._debugState.latestPageState;
+    const sl = Overlay._seatLabel;
+    return [
+      `ws: ${this._debugState.wsHookAttached ? 'yes' : 'no'}`,
+      `deal hook: ${this._debugState.hookAttached ? 'yes' : 'no'}`,
+      `table: ${latest?.tableActive === false ? 'inactive' : 'active'}`,
+      `ws frames: ${latest?.wsInCount ?? 0}/${latest?.wsOutCount ?? 0}`,
+      `tableKey: ${latest?.tableKey ?? '-'}`,
+      `dealKey: ${latest?.dealKey ?? '-'}`,
+      `board: ${latest?.boardNumber ?? '-'}`,
+      `turn: ${latest?.whosTurn ?? '-'}`,
+      `decl: ${latest?.declarer ?? '-'} (${sl(latest?.declarer)})`,
+      `dummy: ${latest?.dummy ?? '-'} (${sl(latest?.dummy)})`,
+      `contract: ${latest?.dealDumpContract ?? '-'}`,
+      `trick: ${latest?.currentTrick ?? '-'}`,
+      `---`,
+      `deal tags: ${latest?.dealDumpTags ?? '-'}`,
+      `deal attrs: ${latest?.dealDumpAttrs ?? '-'}`,
+      `all attr names: ${latest?.dealDumpAttrNames ?? '-'}`
+    ];
+  }
+
+  /** @private */
+  _buildDebugText() {
+    const lines = [
+      '=== BBO Timer Debug ===',
+      ...this._getDebugSummaryLines(),
+      '',
+      '=== Events ==='
+    ];
+    for (const event of this._debugState.recentEvents) {
+      lines.push(`${event.ts} ${event.source || 'content'} ${event.type}${event.detail ? ` ${event.detail}` : ''}`);
+    }
+    return lines.join('\n');
   }
 }

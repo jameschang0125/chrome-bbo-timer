@@ -9,7 +9,7 @@
   const MAX_SEARCH_DEPTH = 10;
   const MAX_KEYS_PER_OBJECT = 80;
   const MAX_ITEMS_PER_ARRAY = 80;
-  const HOOK_MISS_THROTTLE_MS = 5000;
+  const HOOK_MISS_THROTTLE_MS = 30000;
 
   let hookedDealViewer = null;
   let lastDealRef = null;
@@ -18,7 +18,18 @@
   let lastHookMissAt = 0;
   let lastTrafficDealSignature = null;
   let unparsedInboundDebugCount = 0;
+  const lastKnownDealState = {
+    boardNumber: null,
+    whosTurn: null,
+    declarer: null,
+    dummy: null,
+    currentTrick: null
+  };
   const seenInboundEvents = new WeakSet();
+  let lastDealDump = null;
+  let cardsPlayedInDeal = 0;
+  let liveAuctionCalls = [];  // accumulate raw call values before dealer is known
+  let liveAuctionDealer = null;  // dealer seat for the current live auction
   const trafficState = {
     tableKey: 0,
     dealKey: 0,
@@ -59,20 +70,92 @@
     return Number.isInteger(deal?.boardNumber) ? deal.boardNumber : null;
   }
 
+  function resetKnownDealState() {
+    lastKnownDealState.boardNumber = null;
+    lastKnownDealState.whosTurn = null;
+    lastKnownDealState.declarer = null;
+    lastKnownDealState.dummy = null;
+    lastKnownDealState.currentTrick = null;
+  }
+
+  function updateKnownDealState(deal) {
+    if (!deal) return;
+
+    lastKnownDealState.boardNumber = getBoardNumber(deal);
+    lastKnownDealState.whosTurn = isSeatOrNone(deal.whosTurn) ? deal.whosTurn : null;
+    lastKnownDealState.declarer = isSeatOrNone(deal.declarer) ? deal.declarer : null;
+    lastKnownDealState.dummy = isSeatOrNone(deal.dummy) ? deal.dummy : null;
+    lastKnownDealState.currentTrick = Number.isInteger(deal.currentTrick) ? deal.currentTrick : null;
+  }
+
   function emitDebug(type, detail = {}) {
     document.dispatchEvent(new CustomEvent(DEBUG_EVENT_NAME, {
       detail: { source: 'page-bridge', type, ...detail }
     }));
   }
 
-  function extractMessageType(text) {
-    if (typeof text !== 'string' || !text.length) return null;
-    const token = text.split('\x01', 1)[0].trim();
-    if (/^[a-z0-9_]+$/i.test(token)) {
-      return token;
+  // SignalR message types
+  const SR_INVOCATION = 1;
+  const SR_COMPLETION = 3;
+  const SR_PING = 6;
+  const SR_RECORD_SEP = '\x1e';
+
+  /**
+   * Parse a WebSocket text frame into structured messages.
+   * Handles: SignalR JSON, legacy \x01-delimited, XML-style.
+   * Returns array of { type, target, args, raw } objects.
+   */
+  function parseWsMessages(text) {
+    if (typeof text !== 'string' || !text.length) return [];
+
+    const results = [];
+
+    // SignalR frames are separated by \x1e (record separator)
+    const parts = text.split(SR_RECORD_SEP).filter(Boolean);
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+
+      // Try JSON (SignalR)
+      if (trimmed[0] === '{') {
+        try {
+          const msg = JSON.parse(trimmed);
+          if (msg && typeof msg.type === 'number') {
+            results.push({
+              type: msg.type === SR_INVOCATION ? 'sr-invoke' : `sr-${msg.type}`,
+              target: msg.target || null,
+              args: Array.isArray(msg.arguments) ? msg.arguments : [],
+              raw: trimmed
+            });
+            continue;
+          }
+        } catch { /* not JSON */ }
+      }
+
+      // Legacy: \x01-delimited or XML
+      // BBO packs multiple XML tags in a single WS frame, so extract ALL types.
+      const token = trimmed.split('\x01', 1)[0].trim();
+      if (/^[a-z0-9_]+$/i.test(token)) {
+        results.push({ type: 'legacy', target: token, args: [], raw: trimmed });
+      } else {
+        // Find ALL cs_*/sc_* tags in the frame
+        const tagPattern = /\b((?:cs|sc)_[a-z_]+)\b/gi;
+        let tagMatch;
+        const seenTags = new Set();
+        while ((tagMatch = tagPattern.exec(trimmed)) !== null) {
+          const tag = tagMatch[1];
+          if (!seenTags.has(tag)) {
+            seenTags.add(tag);
+            results.push({ type: 'legacy', target: tag, args: [], raw: trimmed });
+          }
+        }
+        if (!seenTags.size) {
+          results.push({ type: 'legacy', target: null, args: [], raw: trimmed });
+        }
+      }
     }
-    const match = text.match(/\b([cs]s_[a-z_]+)\b/i);
-    return match ? match[1] : null;
+
+    return results;
   }
 
   function extractBoardNumberFromTraffic(text) {
@@ -81,9 +164,9 @@
     return match ? Number.parseInt(match[1], 10) : null;
   }
 
-  function summarizeTraffic(text) {
+  function summarizeTraffic(text, maxLen = 160) {
     if (typeof text !== 'string') return '';
-    return text.replace(/\x01/g, ' | ').slice(0, 120);
+    return text.replace(/\x01/g, ' | ').replace(/\x1e/g, '').slice(0, maxLen);
   }
 
   function decodeWsData(data) {
@@ -138,20 +221,26 @@
       } else {
         emitDebug('ws-in-raw', meta);
       }
-    }).catch(() => {});
+    }).catch((err) => { emitDebug('ws-error', { dir: 'in', msg: String(err?.message || err) }); });
   }
 
-  function publishTrafficState() {
-    publishState();
-  }
+  // Alias kept for readability — traffic state changes should trigger a publish.
+  const publishTrafficState = () => publishState();
 
   function markTableChange() {
     trafficState.tableKey += 1;
     trafficState.boardNumber = null;
     lastTrafficDealSignature = null;
+    resetKnownDealState();
   }
 
   function registerTrafficDeal(boardNumber) {
+    // Set dealer from board number using standard bridge rotation
+    // Board 1=N(0), 2=E(1), 3=S(2), 4=W(3), 5=N(0), ...
+    if (Number.isInteger(boardNumber) && boardNumber > 0) {
+      liveAuctionDealer = SEAT_ORDER[(boardNumber - 1) % 4];
+    }
+
     const signature = `${trafficState.tableKey || 0}:${boardNumber ?? 'unknown'}`;
     if (signature === lastTrafficDealSignature) {
       return false;
@@ -166,6 +255,8 @@
     return true;
   }
 
+  let signalRTargetsSeen = new Set();
+
   function handleTraffic(direction, text) {
     if (direction === 'in') {
       trafficState.wsInCount += 1;
@@ -173,30 +264,407 @@
       trafficState.wsOutCount += 1;
     }
 
-    const messageType = extractMessageType(text);
-    if (!messageType) {
+    const messages = parseWsMessages(text);
+    if (!messages.length) {
       if (direction === 'in' && unparsedInboundDebugCount < 5) {
         unparsedInboundDebugCount += 1;
-        emitDebug('ws-in-unparsed', {
-          preview: summarizeTraffic(text)
-        });
+        emitDebug('ws-in-unparsed', { preview: summarizeTraffic(text) });
       }
       return;
     }
 
-    const boardNumber = extractBoardNumberFromTraffic(text);
-    const interesting = /deal|table|stand|leave|spec/i.test(messageType);
+    for (const msg of messages) {
+      if (msg.type === 'sr-invoke' && msg.target) {
+        handleSignalRInvocation(direction, msg.target, msg.args, msg.raw);
+      } else if (msg.type === `sr-${SR_PING}`) {
+        // Ignore keepalives
+      } else if (msg.type === 'legacy' && msg.target) {
+        handleLegacyMessage(direction, msg.target, msg.raw);
+      } else if (msg.type === 'legacy' && !msg.target) {
+        if (direction === 'in' && unparsedInboundDebugCount < 5) {
+          unparsedInboundDebugCount += 1;
+          emitDebug('ws-in-unparsed', { preview: summarizeTraffic(msg.raw) });
+        }
+      }
+    }
+  }
+
+  function handleSignalRInvocation(direction, target, args, raw) {
+    // Log first occurrence of each SignalR target for discovery
+    if (!signalRTargetsSeen.has(target)) {
+      signalRTargetsSeen.add(target);
+      const preview = raw.length > 200 ? raw.slice(0, 200) + '...' : raw;
+      emitDebug(`sr-${direction}`, {
+        target,
+        argCount: args.length,
+        preview
+      });
+    }
+
+    // Try to extract deal data from SignalR arguments
+    for (const arg of args) {
+      if (isObject(arg) && isDealLike(arg)) {
+        handleDealFromTraffic(arg);
+      }
+      if (isObject(arg)) {
+        if (isDealLike(arg.deal)) handleDealFromTraffic(arg.deal);
+        if (isDealLike(arg.game?.deal)) handleDealFromTraffic(arg.game.deal);
+      }
+    }
+
+    // Detect table/deal messages by target name
+    const lowerTarget = target.toLowerCase();
+    if (/deal|board|hand/i.test(lowerTarget)) {
+      const boardNumber = findBoardNumberInArgs(args);
+      if (registerTrafficDeal(boardNumber)) {
+        publishTrafficState();
+      }
+    }
+
+    if (/table.*open|join.*table|spec.*table/i.test(lowerTarget)) {
+      markTableChange();
+      trafficState.tableActive = true;
+      publishTrafficState();
+    }
+
+    if (/leave.*table|close.*table/i.test(lowerTarget)) {
+      trafficState.tableActive = false;
+      publishTrafficState();
+    }
+  }
+
+  function handleDealFromTraffic(deal) {
+    if (!isDealLike(deal)) return;
+    updateKnownDealState(deal);
+    const boardNumber = getBoardNumber(deal);
+    if (registerTrafficDeal(boardNumber)) {
+      emitDebug('deal-from-traffic', {
+        boardNumber,
+        declarer: deal.declarer,
+        dummy: deal.dummy,
+        trick: deal.currentTrick
+      });
+    }
+    publishTrafficState();
+  }
+
+  function findBoardNumberInArgs(args) {
+    for (const arg of args) {
+      if (typeof arg === 'number' && arg > 0 && arg <= 100) return arg;
+      if (isObject(arg)) {
+        if (Number.isInteger(arg.boardNumber)) return arg.boardNumber;
+        if (Number.isInteger(arg.board)) return arg.board;
+        if (Number.isInteger(arg.boardNum)) return arg.boardNum;
+      }
+    }
+    return null;
+  }
+
+  const SEAT_ORDER = ['n', 'e', 's', 'w'];
+  const SEAT_NAME_TO_ID = { 'south': 2, 'west': 3, 'north': 0, 'east': 1, 's': 2, 'w': 3, 'n': 0, 'e': 1 };
+
+  function seatNameToId(name) {
+    if (!name) return null;
+    const id = SEAT_NAME_TO_ID[name.toLowerCase()];
+    return id !== undefined ? id : null;
+  }
+
+  /**
+   * Parse the auction from sc_call_made tags to determine declarer.
+   *
+   * In bridge, the declarer is the first player of the declaring side
+   * who bid the STRAIN (suit/NT) of the final contract.
+   */
+  function computeDeclarerFromAuction(raw) {
+    // BBO's sc_call_made tags do NOT include direction — it's implicit
+    // from the dealer. Bids go clockwise: dealer, LHO, partner, RHO, ...
+    // Find dealer from <sc_deal dealer="...">
+    const dealerMatch = raw.match(/\bdealer="([^"]+)"/i);
+    if (!dealerMatch) return null;
+    const dealerId = seatNameToId(dealerMatch[1]);
+    if (dealerId === null) return null;
+    const dealerDir = SEAT_ORDER[dealerId]; // 0=n, 1=e, 2=s, 3=w
+
+    // Extract all calls in order (no direction on tags)
+    const calls = [];
+    const tagPattern = /<sc_call_made\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
+    let m;
+    while ((m = tagPattern.exec(raw)) !== null) {
+      const callMatch = m[1].match(/\bcall="([^"]+)"/i);
+      if (callMatch) {
+        calls.push(callMatch[1]);
+      }
+    }
+
+    if (!calls.length) return null;
+
+    // Assign directions starting from dealer, going clockwise
+    const startIdx = SEAT_ORDER.indexOf(dealerDir);
+    const bids = calls.map((call, i) => ({
+      dir: SEAT_ORDER[(startIdx + i) % 4],
+      call
+    }));
+
+    return computeDeclarerFromBids(bids);
+  }
+
+  function isPassCall(call) {
+    const c = call.toLowerCase();
+    return c === 'p' || c === 'pass';
+  }
+
+  function isNonBidCall(call) {
+    const c = call.toLowerCase();
+    return c === 'p' || c === 'pass' || c === 'd' || c === 'double' ||
+           c === 'r' || c === 'redouble' || c === 'redbl';
+  }
+
+  function computeDeclarerFromBids(bids) {
+    if (!bids.length) return null;
+
+    // Find the final contract: last non-pass/double/redouble bid
+    let lastRealBid = null;
+    let hasRealBid = false;
+    for (const bid of bids) {
+      if (!isNonBidCall(bid.call)) {
+        lastRealBid = bid;
+        hasRealBid = true;
+      }
+    }
+
+    // Check if the auction is complete:
+    // - 4 passes (passed out), OR
+    // - at least one real bid followed by 3 consecutive passes at the end
+    const lastThree = bids.slice(-3);
+    const auctionComplete =
+      (bids.length >= 4 && bids.every((b) => isPassCall(b.call))) ||
+      (hasRealBid && bids.length >= 4 && lastThree.length === 3 &&
+        lastThree.every((b) => isPassCall(b.call)));
+
+    // Debug: emit bid details
+    const bidSummary = bids.map((b) => `${b.dir}:${b.call}`).join(' ');
+    emitDebug('auction-parse', {
+      count: bids.length,
+      bids: bidSummary,
+      lastReal: lastRealBid ? `${lastRealBid.dir}:${lastRealBid.call}` : 'none',
+      complete: auctionComplete
+    });
+
+    if (!auctionComplete) return null; // Auction still in progress
+    if (!lastRealBid) return null; // All passes — no contract
+
+    // Extract strain from the contract (e.g., "3N" → "n", "4H" → "h", "1C" → "c")
+    const strain = lastRealBid.call.replace(/^[1-7]/, '').toLowerCase();
+
+    // The declaring side: the partnership that made the final bid
+    const declaringSide = lastRealBid.dir;
+    const partner = { n: 's', s: 'n', e: 'w', w: 'e' }[declaringSide];
+    const sideMembers = [declaringSide, partner];
+
+    // Declarer: first player of the declaring side who bid this strain
+    for (const bid of bids) {
+      if (isNonBidCall(bid.call)) continue;
+      const bidStrain = bid.call.replace(/^[1-7]/, '').toLowerCase();
+      if (bidStrain === strain && sideMembers.includes(bid.dir)) {
+        return {
+          declarer: seatNameToId(bid.dir),
+          dummy: seatNameToId(partner === bid.dir ? declaringSide : partner),
+          contract: lastRealBid.call
+        };
+      }
+    }
+
+    // Fallback: last bidder is declarer
+    return {
+      declarer: seatNameToId(lastRealBid.dir),
+      dummy: seatNameToId(partner),
+      contract: lastRealBid.call
+    };
+  }
+
+  function extractPlayInfoFromXml(raw) {
+    const result = {};
+
+    // Board number
+    const boardMatch = raw.match(/\b(?:board_number|boardnumber|boardno|board)="(\d+)"/i);
+    if (boardMatch) result.boardNumber = Number.parseInt(boardMatch[1], 10);
+
+    // Dealer
+    const dealerMatch = raw.match(/\bdealer="([^"]+)"/i);
+    if (dealerMatch) result.dealer = seatNameToId(dealerMatch[1]);
+
+    // Compute declarer from auction
+    const auctionResult = computeDeclarerFromAuction(raw);
+    if (auctionResult || dealerMatch) {
+      emitDebug('extract-play-info', {
+        hasAuction: !!auctionResult,
+        declarer: auctionResult?.declarer ?? 'null',
+        contract: auctionResult?.contract ?? 'null',
+        hasBoard: result.boardNumber ?? 'null',
+        dealer: result.dealer ?? 'null',
+        resultKeys: Object.keys(result).join(',')
+      });
+    }
+    if (auctionResult) {
+      result.declarer = auctionResult.declarer;
+      result.dummy = auctionResult.dummy;
+      result.contract = auctionResult.contract;
+    }
+
+    return Object.keys(result).length ? result : null;
+  }
+
+  function tryResolveLiveAuction() {
+    if (!liveAuctionCalls.length || !liveAuctionDealer) return;
+
+    const startIdx = SEAT_ORDER.indexOf(liveAuctionDealer);
+    if (startIdx < 0) return;
+
+    const bids = liveAuctionCalls.map((call, i) => ({
+      dir: SEAT_ORDER[(startIdx + i) % 4],
+      call
+    }));
+
+    const result = computeDeclarerFromBids(bids);
+    if (result) {
+      lastKnownDealState.declarer = result.declarer;
+      lastKnownDealState.dummy = result.dummy;
+      emitDebug('play-info', {
+        source: 'live-auction',
+        bids: bids.length,
+        declarer: result.declarer,
+        dummy: result.dummy,
+        contract: result.contract
+      });
+      publishState();
+    }
+  }
+
+  function handleLegacyMessage(direction, messageType, raw) {
+    const boardNumber = extractBoardNumberFromTraffic(raw);
+    const isDealMsg = /deal|auction|contract/i.test(messageType);
+    const interesting = isDealMsg || /play|table|stand|leave|spec|bid|trick|card|turn/i.test(messageType);
     if (interesting) {
       emitDebug(`ws-${direction}`, {
         messageType,
         boardNumber,
-        preview: summarizeTraffic(text)
+        preview: summarizeTraffic(raw, isDealMsg ? 500 : 160)
       });
     }
 
-    if (messageType === 'sc_deal') {
-      if (registerTrafficDeal(boardNumber)) {
-        publishTrafficState();
+    // Detect historical board replays (responses to cs_get_played_boards).
+    // These have sc_board_details with a request_id starting with "d~".
+    // Don't register them as new deals, but DO extract play info from them.
+    const boardDetailsMatch = raw.match(/<sc_board_details[^>]*request_id="(d~[^"]*)"/);
+    const isHistoricalReplay = !!boardDetailsMatch;
+
+    // Only extract play info from messages that could contain deal/auction data
+    const couldHavePlayInfo = raw.includes('dealer=') || raw.includes('sc_call_made');
+    const playInfo = couldHavePlayInfo ? extractPlayInfoFromXml(raw) : null;
+    if (playInfo) {
+      // Debug: log what extractPlayInfoFromXml found
+      if (playInfo.declarer !== null && playInfo.declarer !== undefined) {
+        emitDebug('set-declarer', {
+          messageType,
+          declarer: playInfo.declarer,
+          dummy: playInfo.dummy,
+          contract: playInfo.contract,
+          board: playInfo.boardNumber,
+          isHistorical: isHistoricalReplay,
+          prevDeclarer: lastKnownDealState.declarer
+        });
+        lastKnownDealState.declarer = playInfo.declarer;
+      }
+      if (playInfo.dummy !== null && playInfo.dummy !== undefined) {
+        lastKnownDealState.dummy = playInfo.dummy;
+      }
+      if (playInfo.boardNumber !== null && playInfo.boardNumber !== undefined) {
+        lastKnownDealState.boardNumber = playInfo.boardNumber;
+        trafficState.boardNumber = playInfo.boardNumber;
+      }
+      // If we got declarer but no dummy, compute dummy as partner
+      if (lastKnownDealState.declarer !== null && lastKnownDealState.dummy === null) {
+        lastKnownDealState.dummy = (lastKnownDealState.declarer + 2) % 4;
+      }
+      if (playInfo.declarer !== null && playInfo.declarer !== undefined) {
+        emitDebug('play-info', {
+          messageType,
+          declarer: playInfo.declarer,
+          dummy: playInfo.dummy,
+          dealer: playInfo.dealer,
+          contract: playInfo.contract,
+          board: playInfo.boardNumber
+        });
+      }
+      publishState();
+    }
+
+    if (messageType === 'sc_call_made') {
+      // Live auction: accumulate call values (direction assigned later when dealer is known)
+      const callMatch = raw.match(/<sc_call_made(?:[^>"']|"[^"]*"|'[^']*')*\bcall="([^"]+)"/i);
+      if (callMatch) {
+        liveAuctionCalls.push(callMatch[1]);
+      }
+      return;
+    }
+
+    if (messageType === 'sc_card_played') {
+      // On first card played, try to compute declarer from live auction
+      if (cardsPlayedInDeal === 0 && lastKnownDealState.declarer === null) {
+        tryResolveLiveAuction();
+      }
+      cardsPlayedInDeal += 1;
+      lastKnownDealState.currentTrick = Math.floor((cardsPlayedInDeal - 1) / 4);
+      publishState();
+      return;
+    }
+
+    if (messageType === 'sc_deal' || messageType === 'sc_deal_blast_complete') {
+      // Set dealer for live bid tracking and try to resolve any pending auction
+      const dealerFromXml = raw.match(/\bdealer="([^"]+)"/i);
+      liveAuctionDealer = dealerFromXml ? SEAT_ORDER[seatNameToId(dealerFromXml[1])] : null;
+
+      // If we have pending live bids from before the deal message, resolve now
+      if (liveAuctionCalls.length > 0 && liveAuctionDealer && lastKnownDealState.declarer === null) {
+        tryResolveLiveAuction();
+      }
+      liveAuctionCalls = [];
+      const cardTags = [...raw.matchAll(/<sc_card_played\b/g)];
+      cardsPlayedInDeal = cardTags.length;
+      lastKnownDealState.currentTrick = cardsPlayedInDeal > 0
+        ? Math.floor((cardsPlayedInDeal - 1) / 4) : -1;
+
+      // Dump all XML tags and key attributes for discovery
+      const tags = [...raw.matchAll(/<(\w+)[\s>]/g)].map((m) => m[1]);
+      const allAttrs = [...raw.matchAll(/\b(\w+)="([^"]{1,60})"/g)];
+      const keyAttrs = allAttrs
+        .filter(([, k]) => /seat|deal|decl|dummy|contract|bid|lead|play|turn|board|vul|trick|auction|dealer/i.test(k))
+        .map(([, k, v]) => `${k}=${v}`)
+        .slice(0, 20);
+      // Also grab ALL unique attribute names (regardless of value)
+      const attrNames = [...new Set(allAttrs.map(([, k]) => k))].join(',');
+      const bidTags = [...raw.matchAll(/<sc_call_made\b/g)];
+      // Get the computed contract for display
+      const auctionResult = playInfo?.contract ?? null;
+      lastDealDump = {
+        tags: [...new Set(tags)].join(','),
+        attrs: keyAttrs.join(' | ') || 'none',
+        allAttrNames: attrNames,
+        bids: bidTags.length,
+        cards: cardTags.length,
+        declarer: lastKnownDealState.declarer,
+        dummy: lastKnownDealState.dummy,
+        contract: auctionResult,
+        len: raw.length
+      };
+      emitDebug('deal-dump', lastDealDump);
+
+      // Only register as a new deal if this is NOT a historical replay
+      if (!isHistoricalReplay) {
+        const bn = playInfo?.boardNumber ?? boardNumber;
+        if (registerTrafficDeal(bn)) {
+          publishTrafficState();
+        }
       }
       return;
     }
@@ -246,7 +714,7 @@
         if (text) {
           handleTraffic('out', text);
         }
-      }).catch(() => {});
+      }).catch((err) => { emitDebug('ws-error', { dir: 'out', msg: String(err?.message || err) }); });
       return nativeSend.call(this, data);
     };
 
@@ -286,15 +754,55 @@
     }
   }
 
+  /**
+   * Extract Angular component/context data from a DOM element.
+   *
+   * Angular 9-16: __ngContext__ holds an LView array directly.
+   * Angular 17+:  __ngContext__ holds a numeric node index; the LView
+   *               is no longer stored on DOM elements.  Use the window.ng
+   *               debug API (getComponent / getContext) instead.
+   */
   function getNgContext(element) {
     if (!element) return null;
 
+    // Strategy 1: Angular debug API (works on Angular 12+ including 17+)
+    const ng = window.ng;
+    if (ng) {
+      const component = typeof ng.getComponent === 'function'
+        ? safeCall(() => ng.getComponent(element))
+        : null;
+      if (isObject(component)) return component;
+
+      const context = typeof ng.getContext === 'function'
+        ? safeCall(() => ng.getContext(element))
+        : null;
+      if (isObject(context)) return context;
+    }
+
+    // Strategy 2: direct __ngContext__ property (Angular 9-16)
+    const raw = getRawNgValue(element);
+    if (raw === null || raw === undefined) return null;
+
+    if (Array.isArray(raw)) return raw;
+    if (isObject(raw)) {
+      if (Array.isArray(raw.lView)) return raw.lView;
+      return raw;
+    }
+
+    return null;
+  }
+
+  function safeCall(fn) {
+    try { return fn(); } catch { return null; }
+  }
+
+  function getRawNgValue(element) {
+    if (!element) return null;
     for (const key of Object.getOwnPropertyNames(element)) {
-      if (key.startsWith('__ngContext__')) {
+      if (key.startsWith('__ngContext__') || key.startsWith('__ng')) {
         return element[key];
       }
     }
-
     return null;
   }
 
@@ -348,11 +856,12 @@
     return keys.map((key) => value[key]);
   }
 
-  function findInGraph(roots, predicate) {
+  function findInGraph(roots, predicate, stats) {
     const queue = roots
       .filter(isObject)
       .map((value) => ({ value, depth: 0 }));
     const seen = new WeakSet();
+    let visited = 0;
 
     while (queue.length) {
       const { value, depth } = queue.shift();
@@ -361,8 +870,10 @@
         continue;
       }
       seen.add(value);
+      visited += 1;
 
       if (predicate(value)) {
+        if (stats) stats.visited = visited;
         return value;
       }
 
@@ -377,6 +888,7 @@
       }
     }
 
+    if (stats) stats.visited = visited;
     return null;
   }
 
@@ -399,17 +911,105 @@
     return roots;
   }
 
-  function findDeal() {
-    const roots = getSearchRoots();
-    const holder = findInGraph(roots, (value) => {
-      return isDealLike(value) || isDealLike(value.deal) || isDealLike(value.game?.deal);
-    });
+  let cachedDeal = null;
+  let dealSearchMissCount = 0;
+  let dealSearchHitCount = 0;
 
-    if (!holder) {
-      return null;
+  function getSimpleRoots() {
+    // Minimal search roots matching the approach that worked at 877b2c3
+    const roots = [];
+    const appRoot = document.querySelector('app-root');
+    const nameBarHosts = Array.from(document.querySelectorAll('name-bar')).slice(0, 4);
+
+    if (appRoot) {
+      roots.push(getNgContext(appRoot));
+    }
+    for (const host of nameBarHosts) {
+      roots.push(getNgContext(host));
+    }
+    return roots;
+  }
+
+  function findDeal() {
+    // Cache: BBO mutates the deal object in place, so a cached reference
+    // always reflects the current state (e.g., declarer changes from -1
+    // during bidding to a valid seat ID during play).  Without the cache,
+    // the BFS may intermittently find a stale copy or fail entirely,
+    // causing lastKnownDealState to stick on bidding-phase values.
+    if (isDealLike(cachedDeal)) {
+      return cachedDeal;
     }
 
-    return isDealLike(holder) ? holder : holder.deal || holder.game?.deal || null;
+    const dealPredicate = (value) => {
+      return isDealLike(value) || isDealLike(value.deal) || isDealLike(value.game?.deal);
+    };
+
+    // Try the simple approach first (877b2c3 style — direct contexts only)
+    const simpleRoots = getSimpleRoots();
+    const simpleStats = {};
+    let holder = findInGraph(simpleRoots, dealPredicate, simpleStats);
+
+    // Fall back to broader search if simple approach fails
+    if (!holder) {
+      const broadRoots = getSearchRoots();
+      const broadStats = {};
+      holder = findInGraph(broadRoots, dealPredicate, broadStats);
+
+      if (!holder) {
+        dealSearchMissCount += 1;
+        if (dealSearchMissCount <= 3 || dealSearchMissCount % 200 === 0) {
+          const appRoot = document.querySelector('app-root');
+          const hasNgCtx = appRoot ? !!getNgContext(appRoot) : false;
+          const nameBarCount = document.querySelectorAll('name-bar').length;
+          const nameBarClassCount = document.querySelectorAll('.nameBarClass').length;
+
+          // Discover what Angular-ish properties exist on app-root
+          let ngProps = '';
+          let ngType = '';
+          if (appRoot) {
+            const props = Object.getOwnPropertyNames(appRoot)
+              .filter((k) => /^__?ng|^ng-|^_ng/.test(k));
+            ngProps = props.slice(0, 10).join(',') || 'none';
+            const rawVal = props.length ? appRoot[props[0]] : null;
+            ngType = rawVal === null ? 'null'
+              : Array.isArray(rawVal) ? `array(${rawVal.length})`
+              : typeof rawVal;
+          }
+
+          const hasNgApi = !!(window.ng?.getComponent);
+
+          emitDebug('deal-search-miss', {
+            miss: dealSearchMissCount,
+            appRoot: !!appRoot,
+            ngCtx: hasNgCtx,
+            ngApi: hasNgApi,
+            ngProps,
+            ngType,
+            nameBars: nameBarCount,
+            nameBarClasses: nameBarClassCount,
+            simpleRoots: simpleRoots.filter(Boolean).length,
+            simpleVisited: simpleStats.visited || 0,
+            broadRoots: broadRoots.length,
+            broadVisited: broadStats.visited || 0
+          });
+        }
+        cachedDeal = null;
+        return null;
+      }
+    }
+
+    cachedDeal = isDealLike(holder) ? holder : holder.deal || holder.game?.deal || null;
+    dealSearchHitCount += 1;
+    if (dealSearchHitCount <= 3) {
+      emitDebug('deal-found', {
+        hit: dealSearchHitCount,
+        missesBefore: dealSearchMissCount,
+        declarer: cachedDeal?.declarer,
+        dummy: cachedDeal?.dummy,
+        trick: cachedDeal?.currentTrick
+      });
+    }
+    return cachedDeal;
   }
 
   function findDealViewer() {
@@ -502,7 +1102,11 @@
     );
     if (!deal && !hasTrafficState) return null;
 
-    const boardNumber = getBoardNumber(deal) ?? trafficState.boardNumber;
+    if (deal) {
+      updateKnownDealState(deal);
+    }
+
+    const boardNumber = getBoardNumber(deal) ?? lastKnownDealState.boardNumber ?? trafficState.boardNumber;
     if (deal && (dealSequence === 0 || deal !== lastDealRef || boardNumber !== lastBoardNumber)) {
       registerDeal(deal);
     }
@@ -511,15 +1115,19 @@
       tableKey: trafficState.tableKey,
       dealKey: trafficState.dealKey || dealSequence,
       boardNumber,
-      whosTurn: deal?.whosTurn ?? null,
-      declarer: deal?.declarer ?? null,
-      dummy: deal?.dummy ?? null,
-      currentTrick: deal?.currentTrick ?? null,
+      whosTurn: deal?.whosTurn ?? lastKnownDealState.whosTurn,
+      declarer: deal?.declarer ?? lastKnownDealState.declarer,
+      dummy: deal?.dummy ?? lastKnownDealState.dummy,
+      currentTrick: deal?.currentTrick ?? lastKnownDealState.currentTrick,
       tableActive: trafficState.tableActive,
       wsHooked: trafficState.wsHooked,
       wsInCount: trafficState.wsInCount,
       wsOutCount: trafficState.wsOutCount,
-      nameBarSeats: getNameBarSeats()
+      nameBarSeats: getNameBarSeats(),
+      dealDumpTags: lastDealDump?.tags ?? null,
+      dealDumpAttrs: lastDealDump?.attrs ?? null,
+      dealDumpAttrNames: lastDealDump?.allAttrNames ?? null,
+      dealDumpContract: lastDealDump?.contract ?? null
     };
   }
 
