@@ -173,6 +173,23 @@
   font-weight: bold;
 }
 
+.bbo-timer-popup-copy {
+  margin-top: 6px;
+  padding: 2px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 4px;
+  background: none;
+  color: rgba(255, 255, 255, 0.7);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.bbo-timer-popup-copy:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+}
+
 .bbo-timer-popup-empty {
   color: rgba(255, 255, 255, 0.75);
 }

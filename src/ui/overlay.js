@@ -128,6 +128,23 @@ class Overlay {
     popupList.className = 'bbo-timer-popup-list';
     popup.appendChild(popupList);
 
+    const popupCopyBtn = document.createElement('button');
+    popupCopyBtn.className = 'bbo-timer-popup-copy';
+    popupCopyBtn.textContent = 'Copy';
+    popupCopyBtn.dataset.bboClickable = 'true';
+    popupCopyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const text = this._buildPopupText();
+      navigator.clipboard.writeText(text).then(() => {
+        popupCopyBtn.textContent = 'Copied!';
+        setTimeout(() => { popupCopyBtn.textContent = 'Copy'; }, 1500);
+      }).catch(() => {
+        popupCopyBtn.textContent = 'Failed';
+        setTimeout(() => { popupCopyBtn.textContent = 'Copy'; }, 1500);
+      });
+    });
+    popup.appendChild(popupCopyBtn);
+
     overlay.appendChild(popup);
 
     const debugPanel = document.createElement('div');
@@ -386,6 +403,38 @@ class Overlay {
 
       this._popupList.appendChild(row);
     }
+  }
+
+  /** @private */
+  _buildPopupText() {
+    const deals = this._state.dealHistory;
+    const ft = Overlay.formatTime;
+    const seats = TimerEngine.SEATS;
+
+    if (this._showAllDeals) {
+      const pad = (s, n) => s.padStart(n);
+      const lines = [`     ${seats.map((s) => pad(s, 6)).join('')}`];
+      for (const deal of deals) {
+        const label = (deal.label || '').padEnd(4);
+        const times = seats.map((s) => pad(ft(deal.elapsed[s] || 0), 6)).join('');
+        lines.push(`${label} ${times}`);
+      }
+      const totals = seats.map((s) => pad(ft(this._state.totals[s] || 0), 6)).join('');
+      lines.push(`Tot  ${totals}`);
+      return lines.join('\n');
+    }
+
+    if (this._selectedSeat) {
+      const seat = this._selectedSeat;
+      const lines = [`${seat} ${ft(this._state.totals[seat] || 0)}`];
+      for (const deal of deals) {
+        const label = deal.label || '';
+        lines.push(`${label ? label + ' - ' : ''}${ft(deal.elapsed[seat] || 0)}`);
+      }
+      return lines.join('\n');
+    }
+
+    return '';
   }
 
   /** @private */
