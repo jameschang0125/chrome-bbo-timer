@@ -190,7 +190,9 @@ class BBOObserver {
 
       for (let i = 0; i < styles.length; i++) {
         const count = counts.get(styles[i].signature);
-        if (count === 1 && counts.size > 1) {
+        // A bar under the mouse pointer only looks unique because of BBO's
+        // hover styling — never treat it as the active player.
+        if (count === 1 && counts.size > 1 && !this._isHovered(this._nameBars[i])) {
           activeSeat = this._seatPositions[i] || BBOObserver.SEAT_POSITIONS[i];
           break;
         }
@@ -217,6 +219,15 @@ class BBOObserver {
   /** @private */
   _matchesKnownActiveStyle(style) {
     return BBOObserver.ACTIVE_COLORS.includes(style.backgroundColor);
+  }
+
+  /** @private */
+  _isHovered(bar) {
+    try {
+      return !!bar && bar.matches(':hover');
+    } catch {
+      return false;
+    }
   }
 
   /** @private */

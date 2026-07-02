@@ -30,6 +30,9 @@
   let cardsPlayedInDeal = 0;
   let liveAuctionCalls = [];  // accumulate raw call values before dealer is known
   let liveAuctionDealer = null;  // dealer seat for the current live auction
+  let dealHands = null;  // seat id -> Set of cards ('SA','HT',...) from sc_deal
+  let seatOccupants = {};  // seat id -> lowercased username, from sc_player_sit
+  let lastSeatMapSignature = null;
   const trafficState = {
     tableKey: 0,
     dealKey: 0,
@@ -231,16 +234,12 @@
     trafficState.tableKey += 1;
     trafficState.boardNumber = null;
     lastTrafficDealSignature = null;
+    seatOccupants = {};
+    lastSeatMapSignature = null;
     resetKnownDealState();
   }
 
   function registerTrafficDeal(boardNumber) {
-    // Set dealer from board number using standard bridge rotation
-    // Board 1=N(0), 2=E(1), 3=S(2), 4=W(3), 5=N(0), ...
-    if (Number.isInteger(boardNumber) && boardNumber > 0) {
-      liveAuctionDealer = SEAT_ORDER[(boardNumber - 1) % 4];
-    }
-
     const signature = `${trafficState.tableKey || 0}:${boardNumber ?? 'unknown'}`;
     if (signature === lastTrafficDealSignature) {
       return false;
@@ -405,7 +404,9 @@
       call
     }));
 
-    return computeDeclarerFromBids(bids);
+    // If cards are in the raw text, play has started — auction is definitely complete
+    const playStarted = raw.includes('<sc_card_played');
+    return computeDeclarerFromBids(bids, { playStarted });
   }
 
   function isPassCall(call) {
@@ -419,7 +420,7 @@
            c === 'r' || c === 'redouble' || c === 'redbl';
   }
 
-  function computeDeclarerFromBids(bids) {
+  function computeDeclarerFromBids(bids, { playStarted = false } = {}) {
     if (!bids.length) return null;
 
     // Find the final contract: last non-pass/double/redouble bid
@@ -434,12 +435,15 @@
 
     // Check if the auction is complete:
     // - 4 passes (passed out), OR
-    // - at least one real bid followed by 3 consecutive passes at the end
+    // - at least one real bid followed by 3 consecutive passes at the end, OR
+    // - play has started (cards being played = auction definitely over,
+    //   BBO sometimes omits the final 1-2 passes)
     const lastThree = bids.slice(-3);
+    const trailingPasses = lastThree.length === 3 && lastThree.every((b) => isPassCall(b.call));
     const auctionComplete =
       (bids.length >= 4 && bids.every((b) => isPassCall(b.call))) ||
-      (hasRealBid && bids.length >= 4 && lastThree.length === 3 &&
-        lastThree.every((b) => isPassCall(b.call)));
+      (hasRealBid && bids.length >= 4 && trailingPasses) ||
+      (hasRealBid && playStarted);
 
     // Debug: emit bid details
     const bidSummary = bids.map((b) => `${b.dir}:${b.call}`).join(' ');
@@ -453,8 +457,13 @@
     if (!auctionComplete) return null; // Auction still in progress
     if (!lastRealBid) return null; // All passes — no contract
 
-    // Extract strain from the contract (e.g., "3N" → "n", "4H" → "h", "1C" → "c")
-    const strain = lastRealBid.call.replace(/^[1-7]/, '').toLowerCase();
+    // Extract strain from the contract (e.g., "3N" → "n", "4H" → "h", "1C" → "c").
+    // Normalize "nt" → "n" so mixed notations ("1N" vs "3NT") still compare equal.
+    const strainOf = (call) => {
+      const s = call.replace(/^[1-7]/, '').toLowerCase();
+      return s === 'nt' ? 'n' : s;
+    };
+    const strain = strainOf(lastRealBid.call);
 
     // The declaring side: the partnership that made the final bid
     const declaringSide = lastRealBid.dir;
@@ -464,7 +473,7 @@
     // Declarer: first player of the declaring side who bid this strain
     for (const bid of bids) {
       if (isNonBidCall(bid.call)) continue;
-      const bidStrain = bid.call.replace(/^[1-7]/, '').toLowerCase();
+      const bidStrain = strainOf(bid.call);
       if (bidStrain === strain && sideMembers.includes(bid.dir)) {
         return {
           declarer: seatNameToId(bid.dir),
@@ -514,10 +523,111 @@
     return Object.keys(result).length ? result : null;
   }
 
-  function tryResolveLiveAuction() {
-    if (!liveAuctionCalls.length || !liveAuctionDealer) return;
+  function normalizeCard(value) {
+    if (typeof value !== 'string') return null;
+    const v = value.toUpperCase().replace('10', 'T');
+    return /^[SHDC][2-9TJQKA]$/.test(v) ? v : null;
+  }
 
-    const startIdx = SEAT_ORDER.indexOf(liveAuctionDealer);
+  /**
+   * Parse one hand attribute into a Set of cards ('SA', 'HT', ...).
+   * Supports BBO's grouped format ("SAKQJHAKQDAKQCAKQ") and the
+   * dot-separated format ("AKQJ.AKQ.AKQ.AKQ", suit order S.H.D.C).
+   * Returns null unless exactly 13 cards parse — guards against picking up
+   * a username or other non-hand value from a similarly named attribute.
+   */
+  function parseHandString(hand) {
+    if (typeof hand !== 'string' || !hand) return null;
+    const normalized = hand.toUpperCase().replace(/10/g, 'T');
+    const cards = new Set();
+
+    if (normalized.includes('.')) {
+      const parts = normalized.split('.');
+      if (parts.length !== 4) return null;
+      const suits = ['S', 'H', 'D', 'C'];
+      parts.forEach((ranks, i) => {
+        for (const ch of ranks) {
+          if (/[2-9TJQKA]/.test(ch)) cards.add(suits[i] + ch);
+        }
+      });
+    } else {
+      let suit = null;
+      for (const ch of normalized) {
+        if (ch === 'S' || ch === 'H' || ch === 'D' || ch === 'C') {
+          suit = ch;
+        } else if (suit && /[2-9TJQKA]/.test(ch)) {
+          cards.add(suit + ch);
+        }
+      }
+    }
+
+    return cards.size === 13 ? cards : null;
+  }
+
+  /** Extract the four hands from an <sc_deal> tag's south/west/north/east attributes. */
+  function parseDealHands(region) {
+    const dealTag = (region.match(/<sc_deal\b[^>]*>/i) || [])[0];
+    if (!dealTag) return null;
+
+    const hands = {};
+    let found = false;
+    for (const [name, id] of Object.entries(SEAT_NAME_TO_ID)) {
+      if (name.length === 1) continue;
+      const match = dealTag.match(new RegExp(`\\b${name}="([^"]*)"`, 'i'));
+      const cards = match ? parseHandString(match[1]) : null;
+      if (cards) {
+        hands[id] = cards;
+        found = true;
+      }
+    }
+    return found ? hands : null;
+  }
+
+  /**
+   * Deterministic declarer detection: the hand containing the opening lead
+   * belongs to the leader, and the declarer sits to the leader's right.
+   * Unlike auction reconstruction this cannot be thrown off by missed calls —
+   * use it as the primary method whenever the deal's hands are visible.
+   */
+  function resolveDeclarerFromLead(cardValue) {
+    if (!dealHands) return false;
+    const card = normalizeCard(cardValue);
+    if (!card) return false;
+
+    for (const [seatId, cards] of Object.entries(dealHands)) {
+      if (cards.has(card)) {
+        const leader = Number(seatId);
+        const declarer = (leader + 3) % 4;
+        lastKnownDealState.declarer = declarer;
+        lastKnownDealState.dummy = (declarer + 2) % 4;
+        emitDebug('lead-from-hands', {
+          card,
+          leader,
+          declarer,
+          dummy: lastKnownDealState.dummy
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Fallback dealer from the board number using standard bridge rotation:
+   * board 1=N(0), 2=E(1), 3=S(2), 4=W(3), 5=N(0), ...
+   * Only used when no explicit dealer="..." attribute was seen — the explicit
+   * attribute must win, since not every game follows the standard rotation.
+   */
+  function boardNumberDealer() {
+    const bn = trafficState.boardNumber;
+    return Number.isInteger(bn) && bn > 0 ? SEAT_ORDER[(bn - 1) % 4] : null;
+  }
+
+  function tryResolveLiveAuction() {
+    const dealer = liveAuctionDealer || boardNumberDealer();
+    if (!liveAuctionCalls.length || !dealer) return;
+
+    const startIdx = SEAT_ORDER.indexOf(dealer);
     if (startIdx < 0) return;
 
     const bids = liveAuctionCalls.map((call, i) => ({
@@ -525,7 +635,7 @@
       call
     }));
 
-    const result = computeDeclarerFromBids(bids);
+    const result = computeDeclarerFromBids(bids, { playStarted: true });
     if (result) {
       lastKnownDealState.declarer = result.declarer;
       lastKnownDealState.dummy = result.dummy;
@@ -554,9 +664,13 @@
 
     // Detect historical board replays (responses to cs_get_played_boards).
     // These have sc_board_details with a request_id starting with "d~".
-    // Don't register them as new deals, but DO extract play info from them.
+    // Skip them entirely — their auction/declarer belongs to a PAST board and
+    // would clobber the live deal's state.
     const boardDetailsMatch = raw.match(/<sc_board_details[^>]*request_id="(d~[^"]*)"/);
     const isHistoricalReplay = !!boardDetailsMatch;
+
+    // Skip all state updates for historical board replays
+    if (isHistoricalReplay) return;
 
     // Only extract play info from messages that could contain deal/auction data
     const couldHavePlayInfo = raw.includes('dealer=') || raw.includes('sc_call_made');
@@ -600,54 +714,102 @@
     }
 
     if (messageType === 'sc_call_made') {
-      // Live auction: accumulate call values (direction assigned later when dealer is known)
-      const callMatch = raw.match(/<sc_call_made(?:[^>"']|"[^"]*"|'[^']*')*\bcall="([^"]+)"/i);
-      if (callMatch) {
+      // Frames that contain <sc_deal> are handled by the deal branch below,
+      // which seeds liveAuctionCalls itself — don't double-count.
+      if (/<sc_deal\b/.test(raw)) return;
+
+      // Live auction: accumulate call values (direction assigned later when
+      // dealer is known). BBO can bundle several sc_call_made tags in one
+      // frame, so capture ALL of them — missing even one rotates every later
+      // call to the wrong seat.
+      const callPattern = /<sc_call_made(?:[^>"']|"[^"]*"|'[^']*')*?\bcall="([^"]+)"/gi;
+      for (const callMatch of raw.matchAll(callPattern)) {
         liveAuctionCalls.push(callMatch[1]);
       }
       return;
     }
 
     if (messageType === 'sc_card_played') {
-      // On first card played, try to compute declarer from live auction
+      // If the frame also contains a deal tag, the sc_deal branch (which sees
+      // the same raw) counts the cards — skip to avoid double counting.
+      if (/<sc_deal\b/.test(raw)) return;
+
+      // On the opening lead, determine declarer — from the deal's hands when
+      // visible (deterministic), otherwise from the live auction.
       if (cardsPlayedInDeal === 0 && lastKnownDealState.declarer === null) {
-        tryResolveLiveAuction();
+        const cardMatch = raw.match(/<sc_card_played(?:[^>"']|"[^"]*"|'[^']*')*?\bcard="([^"]+)"/i);
+        if (!cardMatch || !resolveDeclarerFromLead(cardMatch[1])) {
+          tryResolveLiveAuction();
+        }
       }
-      cardsPlayedInDeal += 1;
+      // Count ALL cards in the frame — BBO can bundle several plays.
+      cardsPlayedInDeal += [...raw.matchAll(/<sc_card_played\b/g)].length;
       lastKnownDealState.currentTrick = Math.floor((cardsPlayedInDeal - 1) / 4);
       publishState();
       return;
     }
 
     if (messageType === 'sc_deal' || messageType === 'sc_deal_blast_complete') {
+      const dealTags = [...raw.matchAll(/<sc_deal\b/g)];
+
+      // A standalone sc_deal_blast_complete (no <sc_deal> tag in the frame)
+      // means "hands finished dealing" for the CURRENT board, not a new deal.
+      // Join bundles may already have delivered auction calls — don't wipe
+      // them; just make sure the deal is registered.
+      if (!dealTags.length) {
+        const bn = playInfo?.boardNumber ?? boardNumber;
+        if (registerTrafficDeal(bn)) {
+          publishTrafficState();
+        }
+        return;
+      }
+
+      // Everything before the last <sc_deal> tag belongs to the previous board.
+      const region = raw.slice(dealTags[dealTags.length - 1].index);
+
       // New deal: reset play state so stale declarer/dummy don't carry over
       lastKnownDealState.declarer = null;
       lastKnownDealState.dummy = null;
       lastKnownDealState.whosTurn = null;
 
-      // Set dealer for live bid tracking and try to resolve any pending auction
-      const dealerFromXml = raw.match(/\bdealer="([^"]+)"/i);
+      // Set dealer for live bid tracking
+      const dealerFromXml = region.match(/\bdealer="([^"]+)"/i);
       liveAuctionDealer = dealerFromXml ? SEAT_ORDER[seatNameToId(dealerFromXml[1])] : null;
 
-      // If we have pending live bids from before the deal message, resolve now
-      if (liveAuctionCalls.length > 0 && liveAuctionDealer) {
-        tryResolveLiveAuction();
-      }
-      liveAuctionCalls = [];
+      // Seed the live auction with any calls bundled in this frame — joining
+      // a table mid-board delivers the auction so far together with the deal.
+      // This branch can run twice for one frame (sc_deal AND
+      // sc_deal_blast_complete tags); re-extracting is idempotent, unlike the
+      // old "reset to []" which let the blast-complete pass wipe the calls
+      // the sc_deal pass had collected — losing the start of the auction and
+      // mis-computing the declarer.
+      const callPattern = /<sc_call_made(?:[^>"']|"[^"]*"|'[^']*')*?\bcall="([^"]+)"/gi;
+      liveAuctionCalls = [...region.matchAll(callPattern)].map((m) => m[1]);
 
-      // Count cards AFTER the <sc_deal> tag — cards before it belong to the previous board
-      const dealTagPos = raw.search(/<sc_deal\b/);
-      const afterDeal = dealTagPos >= 0 ? raw.slice(dealTagPos) : raw;
-      const cardTags = [...afterDeal.matchAll(/<sc_card_played\b/g)];
+      // Remember the deal's hands (visible when kibitzing) for deterministic
+      // opening-lead declarer detection.
+      dealHands = parseDealHands(region);
+
+      // Count cards in the region — cards before <sc_deal> belong to the previous board
+      const cardTags = [...region.matchAll(/<sc_card_played\b/g)];
       cardsPlayedInDeal = cardTags.length;
       lastKnownDealState.currentTrick = cardsPlayedInDeal > 0
         ? Math.floor((cardsPlayedInDeal - 1) / 4) : -1;
+
+      // Mid-play join bundle: if the auction parse didn't yield a declarer,
+      // the first card after <sc_deal> is the opening lead — use the hands.
+      if (cardsPlayedInDeal > 0 && lastKnownDealState.declarer === null) {
+        const firstCard = region.match(/<sc_card_played(?:[^>"']|"[^"]*"|'[^']*')*?\bcard="([^"]+)"/i);
+        if (firstCard) {
+          resolveDeclarerFromLead(firstCard[1]);
+        }
+      }
 
       // Dump all XML tags and key attributes for discovery
       const tags = [...raw.matchAll(/<(\w+)[\s>]/g)].map((m) => m[1]);
       const allAttrs = [...raw.matchAll(/\b(\w+)="([^"]{1,60})"/g)];
       const keyAttrs = allAttrs
-        .filter(([, k]) => /seat|deal|decl|dummy|contract|bid|lead|play|turn|board|vul|trick|auction|dealer/i.test(k))
+        .filter(([, k]) => /seat|deal|decl|dummy|contract|bid|lead|play|turn|board|vul|trick|auction|dealer|^(south|west|north|east)$/i.test(k))
         .map(([, k, v]) => `${k}=${v}`)
         .slice(0, 20);
       // Also grab ALL unique attribute names (regardless of value)
@@ -674,6 +836,30 @@
         if (registerTrafficDeal(bn)) {
           publishTrafficState();
         }
+      }
+      return;
+    }
+
+    if (messageType === 'sc_player_sit') {
+      // Track who occupies each seat so name bars can be mapped to compass
+      // seats by username (the Angular seat lookup is unavailable on BBO's
+      // production build).
+      let changed = false;
+      for (const tag of raw.matchAll(/<sc_player_sit\b[^>]*>/gi)) {
+        const username = tag[0].match(/\busername="([^"]*)"/i);
+        const seatAttr = tag[0].match(/\bseat="([^"]*)"/i);
+        const seatId = seatAttr ? seatNameToId(seatAttr[1]) : null;
+        const name = username?.[1]?.trim().toLowerCase();
+        if (name && seatId !== null && seatOccupants[seatId] !== name) {
+          seatOccupants[seatId] = name;
+          changed = true;
+        }
+      }
+      if (changed) {
+        emitDebug('player-sit', {
+          occupants: describeOccupants(seatOccupants)
+        });
+        publishState();
       }
       return;
     }
@@ -1090,12 +1276,92 @@
     return component && isSeatId(component.seat) ? component.seat : null;
   }
 
-  function getNameBarSeats() {
-    const hosts = Array.from(document.querySelectorAll('name-bar')).slice(0, 4);
-    if (hosts.length < 4) return null;
+  function isVisibleElement(element) {
+    if (!element?.isConnected) return false;
 
-    const seats = hosts.map((host) => findNameBarSeat(host));
-    return seats.every(isSeatId) ? seats : null;
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function describeOccupants(occupants) {
+    return Object.entries(occupants)
+      .map(([id, name]) => `${SEAT_ORDER[id]}:${name}`)
+      .join(' ');
+  }
+
+  // BBO renders the name bars as [bottom, left, top, right] which is always
+  // [viewer, LHO, partner, RHO] — the default South-at-bottom order by id:
+  const DEFAULT_BAR_SEAT_IDS = [2, 3, 0, 1]; // S, W, N, E
+
+  /**
+   * Map name bars to compass seats by matching their displayed text against
+   * usernames from sc_player_sit. Because the table layout is always a
+   * rotation of [viewer, LHO, partner, RHO], ONE unambiguous match pins down
+   * all four seats — robots sharing a display name can't block the mapping
+   * as long as any single bar resolves. Conflicting matches return null.
+   */
+  function matchSeatsByUsername(bars) {
+    const occupants = Object.entries(seatOccupants);
+    const directionIds = { north: 0, east: 1, south: 2, west: 3 };
+    const offsets = new Set();
+
+    bars.forEach((bar, i) => {
+      const text = (bar.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!text) return;
+
+      let seatId = null;
+      if (directionIds[text] !== undefined) {
+        // Empty chairs show the direction name
+        seatId = directionIds[text];
+      } else {
+        const matches = occupants.filter(([, name]) => name && text.includes(name));
+        if (matches.length === 1) {
+          seatId = Number(matches[0][0]);
+        }
+      }
+
+      if (seatId !== null) {
+        offsets.add((seatId - DEFAULT_BAR_SEAT_IDS[i] + 4) % 4);
+      }
+    });
+
+    if (offsets.size !== 1) return null;
+    const offset = offsets.values().next().value;
+    return DEFAULT_BAR_SEAT_IDS.map((id) => (id + offset) % 4);
+  }
+
+  function getNameBarSeats() {
+    // Mirror BBOObserver's selection exactly (first 4 VISIBLE .nameBarClass
+    // elements) so that index i here refers to the same physical name bar the
+    // observer watches at index i. Selecting the first 4 `name-bar` hosts
+    // instead would misalign the seat mapping whenever BBO renders hidden or
+    // extra name bars, attributing every seat's time to the wrong player.
+    const bars = Array.from(document.querySelectorAll('.nameBarClass'))
+      .filter(isVisibleElement)
+      .slice(0, 4);
+    if (bars.length < 4) return null;
+
+    // Angular component lookup first (exact when the debug API is available)
+    const ngSeats = bars.map((bar) => findNameBarSeat(bar.closest('name-bar') || bar));
+    const seats = ngSeats.every(isSeatId) ? ngSeats : matchSeatsByUsername(bars);
+
+    if (seats) {
+      const signature = seats.join(',');
+      if (signature !== lastSeatMapSignature) {
+        lastSeatMapSignature = signature;
+        emitDebug('seat-map', {
+          bars: seats.map((id) => SEAT_ORDER[id]).join(','),
+          via: ngSeats.every(isSeatId) ? 'angular' : 'username',
+          occupants: describeOccupants(seatOccupants)
+        });
+      }
+    }
+    return seats;
   }
 
   function buildPayload() {

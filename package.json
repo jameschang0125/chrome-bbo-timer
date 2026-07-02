@@ -1,0 +1,9 @@
+{
+  "name": "bbo-timer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chrome extension that tracks per-seat thinking time on Bridge Base Online",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

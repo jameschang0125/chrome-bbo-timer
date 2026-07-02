@@ -111,23 +111,26 @@
   }
 
   let openingLeaderDetected = false;
+  let lastAuctionSeat = null;
 
   /**
    * If declarer is unknown when play starts, infer it from the opening lead.
    * In bridge, the opening leader is to the LEFT of the declarer.
    * So declarer = the player to the RIGHT of the leader (previous in clockwise order).
+   *
+   * The leader is the last seat that was active BEFORE the first card was
+   * played (trick -1 → 0) — by the time we see trick 0 the highlight has
+   * usually already moved on to the next player (dummy), so using the
+   * currently active seat would misidentify the leader.
    */
-  function tryInferDeclarerFromLead(leaderSeat) {
-    if (!leaderSeat || !latestPageState) return;
+  function tryInferDeclarerFromLead(currentSeat) {
+    if (!latestPageState || openingLeaderDetected) return;
     if (latestPageState.declarer !== null && latestPageState.declarer !== undefined) return;
-    if (openingLeaderDetected) return;
-
-    const trick = latestPageState.currentTrick;
-    if (trick !== 0 && trick !== null && trick !== undefined) return;
+    if (latestPageState.currentTrick !== 0) return;
 
     openingLeaderDetected = true;
 
-    // Leader seat label (e.g., 'N') → seat ID
+    const leaderSeat = lastAuctionSeat || currentSeat;
     const leaderIdx = SEAT_LABELS.indexOf(leaderSeat);
     if (leaderIdx < 0) return;
 
@@ -145,14 +148,23 @@
   function resolveActingSeat(seat) {
     if (!seat || !latestPageState) return seat;
 
+    const trick = latestPageState.currentTrick;
+
+    // While bidding (or before play state is known), remember the most recent
+    // active seat — when trick 0 appears, that seat was the opening leader.
+    if (trick === -1 || trick === null || trick === undefined) {
+      lastAuctionSeat = seat;
+    }
+
     // Try to infer declarer from opening lead if unknown
     tryInferDeclarerFromLead(seat);
 
     const dummySeat = seatIdToLabel(latestPageState.dummy);
     const declarerSeat = seatIdToLabel(latestPageState.declarer);
     const hasPlayRoles = dummySeat && declarerSeat && dummySeat !== declarerSeat;
-    const trickKnown = latestPageState.currentTrick;
-    const canBePlay = trickKnown === null || trickKnown === undefined || trickKnown >= 0;
+    // null must NOT count as play: `null >= 0` is true in JS, which would
+    // redirect dummy's bidding time to declarer before play state is known.
+    const canBePlay = Number.isInteger(trick) && trick >= 0;
 
     if (
       hasPlayRoles &&
@@ -210,6 +222,7 @@
     engine.finishDeal(currentDealLabel);
     lastAppliedSeat = null;
     openingLeaderDetected = false;
+    lastAuctionSeat = null;
 
     // Clear stale declarer/dummy so they don't carry into the next deal's bidding
     if (latestPageState) {
@@ -284,6 +297,8 @@
       const activeSeat = lastObservedSeat;
       lastObservedSeat = null;
       lastAppliedSeat = null;
+      openingLeaderDetected = false;
+      lastAuctionSeat = null;
       pushDebug('reset');
       engine.reset();
       currentTableKey = latestPageState?.tableKey || currentTableKey;
